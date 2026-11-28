@@ -32,6 +32,7 @@ import {
   computeRoleDenySet,
   roleDenialReason,
   illegalHandsReason,
+  illegalHelmsmanChildReason,
 } from "../dist/roles.js"
 
 const HELM = new Set(HELM_TOOLS)
@@ -220,6 +221,29 @@ test("reserved transport deny-with-explanation: roleDenialReason names the role,
 test("illegalHandsReason explains the subagent-origin rule", () => {
   assert.match(illegalHandsReason(undefined), /origin must be "subagent", got \(none\)/)
   assert.match(illegalHandsReason("web"), /got "web"/)
+})
+
+test("web-gap policy pins: bosun/hands allowed tables carry the web tools, helmsman's never do", () => {
+  // The web-gap bench companion (2026-11-28): the phase-3 gold census never
+  // executed web positives, so the TABLE claim is pinned here at unit level
+  // alongside the live census leg. WORK_TOOLS is the shared work surface; the
+  // helmsman station policy excludes every work tool by design.
+  for (const role of [BOSUN, HANDS]) {
+    for (const name of ["web_fetch", "web_search"]) {
+      assert.ok(ROLE_ALLOWED_TOOLS[role].includes(name), `${role} must allow ${name}`)
+    }
+  }
+  for (const name of ["web_fetch", "web_search"]) {
+    assert.ok(!ROLE_ALLOWED_TOOLS[HELMSMAN].includes(name), `helmsman must not allow ${name}`)
+  }
+  assert.ok(WORK_TOOLS.includes("web_fetch") && WORK_TOOLS.includes("web_search"), "work set W carries web")
+})
+
+test("illegalHelmsmanChildReason explains the not-a-child rule (web-gap belt mirror)", () => {
+  assert.match(illegalHelmsmanChildReason("subagent"), /origin must not be "subagent"/)
+  assert.match(illegalHelmsmanChildReason(undefined), /got \(none\)/)
+  assert.match(illegalHelmsmanChildReason("subagent"), /never a dispatched child/)
+  assert.match(illegalHelmsmanChildReason("subagent"), /"standard"/)
 })
 
 test("built dist/role-gate.js carries no @deepseek-ai import specifiers (W-044)", () => {

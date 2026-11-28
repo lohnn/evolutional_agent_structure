@@ -310,6 +310,45 @@ test("ILLEGAL top-level hands: agent/created THROWS (publication rejected) after
   assert.ok(logger.errors.some((e) => /ILLEGAL top-level hands/.test(e.m)), "selection-path fallback logs loudly")
 })
 
+test("ILLEGAL helmsman-composed child (web-gap belt): subagent origin THROWS create and resume; deny-all fallback behind it", async () => {
+  // Mirrors the illegal-Hands battery with the polarity inverted (2026-11-28
+  // web-gap triage: the incident child was an INHERITED helmsman composition
+  // on a subagent origin). agent/created must reject publication, and the
+  // deny-all fallback installed before the throw must refuse everything the
+  // role table does not carry — if the host contains the throw.
+  const { tools, host, logger } = rig(() => "helmsman")
+  const agent = makeAgent(tools, { id: "inherited", sessionId: "sess-inherited", origin: "subagent" })
+  await assert.rejects(
+    () => host.fire("agent/created", { agent, source: "startup" }),
+    (err) => /never a dispatched child/.test(String(err)),
+  )
+  assert.equal(tools.execute("sess-inherited", "bash").kind, "GUARD", "work tools denied by the fallback")
+  assert.match(tools.execute("sess-inherited", "web_fetch").reason, /illegally composed Helmsman CHILD/)
+  assert.ok(logger.errors.some((e) => /rejecting helmsman-composed child/.test(e.m)), "loud error logged")
+
+  // RESUME of the same pre-fix child also rejects (publication refused again):
+  await assert.rejects(
+    () => host.fire("agent/created", { agent, source: "resume" }),
+    (err) => /never a dispatched child/.test(String(err)),
+  )
+
+  // the committed-SELECTION path cannot roll back — the fallback path holds:
+  await host.fire("agent-preset/selected", "sess-inherited")
+  assert.ok(logger.errors.some((e) => /ILLEGAL helmsman-composed child/.test(e.m)), "selection-path fallback logs loudly")
+  assert.equal(tools.execute("sess-inherited", "hive_signal").kind, "GUARD", "fallback still denies everything")
+})
+
+test("a LEGAL helmsman station (top-level origin) is untouched by the child belt", async () => {
+  const { tools, host } = rig(() => "helmsman")
+  const agent = makeAgent(tools, { id: "station", sessionId: "sess-station", origin: undefined })
+  await host.fire("agent/created", { agent, source: "startup" })
+  assert.equal(tools.execute("sess-station", "hive_board_read").kind, "EXECUTED")
+  assert.equal(tools.execute("sess-station", "helm_collect").kind, "EXECUTED")
+  // policy unchanged: the station never sees web
+  assert.equal(tools.execute("sess-station", "web_fetch").kind, "UNKNOWN_TOOL")
+  assert.equal(tools.execute("sess-station", "web_search").kind, "UNKNOWN_TOOL")
+})
+
 test("cold resume replays: legal hands child stays gated correctly; a former hands child that now composes no preset lifts cleanly", async () => {
   let preset = "hands"
   const { tools, host } = rig(() => preset)

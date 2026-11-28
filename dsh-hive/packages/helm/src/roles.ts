@@ -150,6 +150,24 @@ export function illegalHandsReason(origin: string | undefined): string {
   )
 }
 
+/**
+ * Reason for the deny-all fallback on an illegal Helmsman-COMPOSED CHILD —
+ * the belt to the web-gap fix (2026-11-28): `helmsman` is the top-level
+ * station composition and never a dispatched child (dispatchTargetProblem
+ * refuses it at preflight), but the capability dispatcher's inheritance path
+ * minted exactly that before the evolution start specs passed an explicit
+ * `agentPreset` (the incident child composed helmsman with origin
+ * "subagent"). Mirrors the illegal-Hands gate: reject the composition loudly.
+ */
+export function illegalHelmsmanChildReason(origin: string | undefined): string {
+  return (
+    `Refused by the HELM role gate: the "helmsman" preset is the top-level station composition and is ` +
+    `never a dispatched child (session origin must not be "subagent", got ${origin === undefined ? "(none)" : `"${origin}"`}). ` +
+    `A dispatched capability child composes "standard" (evolution's dispatcher passes it explicitly); ` +
+    `the safe fallback denies every tool — re-dispatch through the ordinary channel.`
+  )
+}
+
 // ── Legacy-id normalization (design §0.1/§5.4: one release) ─────────────────
 
 /**

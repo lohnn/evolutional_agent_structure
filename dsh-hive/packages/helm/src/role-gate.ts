@@ -15,7 +15,12 @@
  *    origin "subagent" (dsh child-agent persists it at dispatch); on
  *    agent/created any other origin installs a deny-all execution guard and
  *    THROWS — a direct top-level Hands creation/resume can never publish a
- *    usable Hand. A committed picker selection cannot roll back (session
+ *    usable Hand. The polar twin (web-gap belt, 2026-11-28): Helmsman is the
+ *    top-level STATION composition, so a session with origin "subagent"
+ *    resolving `helmsman` is illegal by the same mechanics — deny-all +
+ *    loud log, and the agent/created window rejects publication (a resumed
+ *    pre-fix inherited child refuses to revive as role cargo). A committed
+ *    picker selection cannot roll back (session
  *    observers are contained after commit), so the same deny-all fallback
  *    applies there — safe interim per design §8, strict select-rejection is
  *    the §4.4 registry leg (CORE-VIS; see the implementation log).
@@ -46,10 +51,13 @@ import type { Agent } from "@deepseek-ai/dsh-agent"
 import type {} from "@deepseek-ai/dsh-agent-preset-registry"
 import {
   ROLE_ALLOWED_TOOLS,
+  HELMSMAN,
+  HANDS,
   isRolePreset,
   computeRoleDenySet,
   roleDenialReason,
   illegalHandsReason,
+  illegalHelmsmanChildReason,
   type RolePresetId,
 } from "./roles.js"
 
@@ -89,6 +97,13 @@ const DENY_ALL_REASON =
   "Refused by the HELM role gate: an illegally composed Hands session has no tools. " +
   'A "hands" preset session may only exist as a Bosun-dispatched child (session origin "subagent"); ' +
   "a session composed directly is denied everything while it lasts, and dispatch must happen through a Bosun's helm_dispatch."
+
+/** Deny-all face for the illegal Helmsman-composed-CHILD composition (web-gap belt, 2026-11-28). */
+const DENY_ALL_HELM_CHILD_REASON =
+  "Refused by the HELM role gate: an illegally composed Helmsman CHILD has no tools. " +
+  'A "helmsman" preset session is the top-level station composition and is never a dispatched child; ' +
+  "a subagent-origin session found composed as Helmsman is denied everything while it lasts. " +
+  'Dispatch capabilities through the ordinary channel — the dispatcher composes "standard" explicitly on every start spec.'
 
 export function apply(ctx: GateCtx) {
   const log = (level: "info" | "warn" | "error", msg: string, extra?: Record<string, unknown>) =>
@@ -181,10 +196,10 @@ export function apply(ctx: GateCtx) {
     }
   }
 
-  /** Deny-all fallback for an illegal Hands composition (§2.3.1/§2.3.6). */
-  function installDenyAllFallback(agent: Agent): (() => void) | undefined {
+  /** Deny-all fallback for an illegal composition: Hands top-level, Helmsman child (§2.3.1/§2.3.6). */
+  function installDenyAllFallback(agent: Agent, reason: string): (() => void) | undefined {
     try {
-      return agent.ctx.tools.guard(() => ({ reason: DENY_ALL_REASON }))
+      return agent.ctx.tools.guard(() => ({ reason }))
     } catch (err) {
       log("error", "[helm-role-gate] deny-all fallback FAILED to install", {
         sessionId: sessionIdOf(agent),
@@ -218,17 +233,39 @@ export function apply(ctx: GateCtx) {
     const role = preset as RolePresetId
     const origin = agent.session?.header?.origin
 
-    if (role === "hands" && origin !== "subagent") {
-      // §2.3.1/§2.3.6: illegally composed Hands. agent/created callers throw
-      // after installing the fallback (rejecting publication); a committed
-      // selection cannot roll back and keeps the deny-all surface + loud log.
+    if (role === HANDS && origin !== "subagent") {
+      // §2.3.1/§2.3.6: illegally composed top-level Hands. agent/created
+      // callers throw after installing the fallback (rejecting publication);
+      // a committed selection cannot roll back and keeps the deny-all
+      // surface + loud log.
       const existing = tracked.get(sessionId)
       if (existing !== undefined) {
         disposeState(existing)
         tracked.delete(sessionId)
       }
-      const fallback = installDenyAllFallback(agent)
+      const fallback = installDenyAllFallback(agent, DENY_ALL_REASON)
       log("error", "[helm-role-gate] ILLEGAL top-level hands composition — deny-all fallback installed", {
+        sessionId,
+        origin: origin ?? "(none)",
+        persistence: fallback === undefined ? "UNPINNED (guard disposer unavailable — see error above)" : "held until disposal",
+      })
+      return "fallback-denied"
+    }
+
+    if (role === HELMSMAN && origin === "subagent") {
+      // Belt to the web-gap fix (2026-11-28), mirroring the Hands branch with
+      // the polarity inverted: helmsman is the top-level STATION composition
+      // and is never legal on a dispatched child — a subagent-origin session
+      // resolving `helmsman` (pre-fix inheritance, a resumed incident child,
+      // or any future inheritance-shaped hole) is illegal. Same mechanics:
+      // deny-all + loud log; agent/created callers throw after the fallback.
+      const existing = tracked.get(sessionId)
+      if (existing !== undefined) {
+        disposeState(existing)
+        tracked.delete(sessionId)
+      }
+      const fallback = installDenyAllFallback(agent, DENY_ALL_HELM_CHILD_REASON)
+      log("error", "[helm-role-gate] ILLEGAL helmsman-composed child — deny-all fallback installed", {
         sessionId,
         origin: origin ?? "(none)",
         persistence: fallback === undefined ? "UNPINNED (guard disposer unavailable — see error above)" : "held until disposal",
@@ -268,12 +305,25 @@ export function apply(ctx: GateCtx) {
     // somehow contained (an older host that swallows listener errors).
     // §2.3.1 note: genuine children persist `origin: 'subagent'`.
     if (role === "hands" && origin !== "subagent") {
-      installDenyAllFallback(agent)
+      installDenyAllFallback(agent, DENY_ALL_REASON)
       log("error", "[helm-role-gate] rejecting direct top-level hands creation/resume", {
         sessionId,
         origin: origin ?? "(none)",
       })
       throw new Error(illegalHandsReason(origin))
+    }
+
+    // Illegal Helmsman-composed CHILD (web-gap belt, 2026-11-28): same
+    // fail-loud mechanics, polarity inverted — a subagent-origin session
+    // composed as helmsman rejects publication on CREATE and on RESUME (an
+    // inherited pre-fix child cannot be revived into a role-cargo session).
+    if (role === "helmsman" && origin === "subagent") {
+      installDenyAllFallback(agent, DENY_ALL_HELM_CHILD_REASON)
+      log("error", "[helm-role-gate] rejecting helmsman-composed child creation/resume", {
+        sessionId,
+        origin: origin ?? "(none)",
+      })
+      throw new Error(illegalHelmsmanChildReason(origin))
     }
 
     // Every other case (role install / keep / lift, non-role lift) goes

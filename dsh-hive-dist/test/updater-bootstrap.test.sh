@@ -67,7 +67,8 @@ archives=(
   hive-dsh-agents-0.0.9.tgz
   hive-dsh-board-0.1.12.tgz
   hive-dsh-dream-archive-0.0.5.tgz
-  hive-dsh-evolution-0.0.12.tgz
+  hive-dsh-evolution-0.0.13.tgz
+  hive-dsh-helm-0.0.5.tgz
   hive-dsh-hivemind-0.0.6.tgz
   hive-dsh-painpoints-0.0.6.tgz
   hive-dsh-tools-0.0.7.tgz
@@ -89,6 +90,6 @@ grep -q "name: '@hive/dsh-board'" "$PROFILE/cordis.patch.yml"
 grep -Fq 'ignore_scripts=true' "$TRACE"
 grep -Fq '@deepseek-ai/cordis-plugin-group@1.0.4' "$TRACE"
 grep -Fq '@deepseek-ai/cordis-plugin-group@1.0.4' dsh-hive-dist/dsh-hive-web.toml
-grep -q 'tarball mode: copied 11 kit tarballs' "$ROOT/updater.log"
+grep -q 'tarball mode: copied 12 kit tarballs' "$ROOT/updater.log"
 
 echo 'updater bootstrap test passed'

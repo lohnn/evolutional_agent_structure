@@ -118,6 +118,23 @@ const TEXT_OUT = {
   render: (_args: unknown, value: string): ContentBlock[] => [{ type: "text", text: value }],
 } as const
 
+/**
+ * Every capability dispatch child composes THIS preset — explicitly, on every
+ * start spec, never by inheritance. Web-gap fix (2026-11-28, web-gap-triage.md):
+ * dsh-subagent's childSessionMeta uses the PARENT's live composed preset when a
+ * start spec omits agentPreset, so a capability child minted by a
+ * role-composed parent (the 2026-11-27-15:56 helmsman picker selection) came
+ * up helmsman-composed — helmsman's policy table excludes ALL work tools,
+ * and a research child reported "no web search or web fetch tools", correctly.
+ * NEVER turn this into preset-id inheritance: if a future design wants a
+ * specific preset for specific dispatches, make it an explicit caller
+ * parameter with THIS as its default. Loud-fail note: profiles composing
+ * @hive/dsh-evolution must register a `standard` preset (dsh-web-app ships
+ * one); a profile without it fails at mount, which is chaste by design —
+ * a refused dispatch is recoverable, inherited role cargo is a silent hole.
+ */
+export const CAPABILITY_CHILD_PRESET = "standard"
+
 import {
   readHiveState,
   writeHiveState,
@@ -2069,6 +2086,10 @@ export class Evolution extends Service {
                 signal: exec.signal,
                 parent,
                 prompt: [{ type: "text", text: def2.persona ? `${def2.persona}\n\n---\n\n# Dispatched task (one-shot consult — return the result inline)\n\n${taskPrompt}` : taskPrompt }] as ContentBlock[],
+                // Web-gap fix: capability children compose `standard` EXPLICITLY
+                // (never inherit the caller's composition — a helmsman- or
+                // bosun-composed parent must not mint role-composed children).
+                agentPreset: CAPABILITY_CHILD_PRESET,
                 ...(agentOptions ? { agentOptions } : {}),
               })
               this.markUsed(target.id, String(activation.childId))
@@ -2113,6 +2134,10 @@ export class Evolution extends Service {
               signal: exec.signal,
               parent,
               prompt: [{ type: "text", text: persona ? `${persona}\n\n---\n\n# Dispatched task\n\n${taskPrompt}` : taskPrompt }] as ContentBlock[],
+              // Web-gap fix: capability children compose `standard` EXPLICITLY
+              // (never inherit the caller's composition — a helmsman- or
+              // bosun-composed parent must not mint role-composed children).
+              agentPreset: CAPABILITY_CHILD_PRESET,
               // Orchestrator-chosen model route (AgentOptions: provider? +
               // model; dsh merges it over the parent's route child-side).
               ...(agentOptions ? { agentOptions } : {}),

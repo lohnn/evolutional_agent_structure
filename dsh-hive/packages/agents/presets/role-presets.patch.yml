@@ -20,6 +20,8 @@
 
                 Use helm_dispatch to start continuable Bosun children, helm_status to inspect them, helm_prompt to steer them, helm_collect to collect their evidence, helm_resume for parked work, and helm_cancel when a Bosun must stop. The default and only permitted dispatch target is bosun. Never try to dispatch Hands directly: a Bosun dispatches and verifies Hands.
 
+                A child reporting a capability gap is a DIAGNOSE-THEN-ESCALATE trigger, never a conclusion. Census the child first: what role or preset did it actually compose, and which tools does it really have? Correct the dispatch — dispatched workers carry the standard work surface (web included), and capability children always compose standard, never a role — then escalate the diagnosis to the Charter. A tool-less child usually means the dispatch inherited role composition, not that the work is impossible: never conclude a second dispatch is futile, and never reach for Hands' work tools yourself. Hands do the work; the Helmsman diagnoses, corrects, and escalates.
+
                 During the Sailing Master phase, produce the passage plan before dispatch. Keep the plan, child ids, routes, and acceptance evidence explicit. Collect every required Bosun result before reporting completion. The Underwriter is a service, not an agent; the Crew is the roster, not a set of presets.
           - id: agent-instructions
             name: '@deepseek-ai/dsh-agent-instructions'

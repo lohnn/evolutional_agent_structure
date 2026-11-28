@@ -273,7 +273,8 @@ const path = process.argv[2]
 if (!fs.existsSync(path)) process.exit(0)
 const text = fs.readFileSync(path, "utf8")
 if (text.includes("@hive/dsh-board")) process.exit(0)
-const row = "    - id: board\n      name: '@hive/dsh-board'\n"if (!/\n- insert:\n/.test(text)) {
+const row = "    - id: board\n      name: '@hive/dsh-board'\n"
+if (!/\n- insert:\n/.test(text)) {
   fs.writeFileSync(path, `${text.replace(/\s*$/, "\n")}\n- insert:\n${row}`)
   console.log("[dsh-hive-update] patch: appended board insert block (tools' board service row)")
 } else {
@@ -361,7 +362,8 @@ KIT_TARBALLS=(
   hive-dsh-agents-0.0.9.tgz
   hive-dsh-board-0.1.12.tgz
   hive-dsh-dream-archive-0.0.5.tgz
-  hive-dsh-evolution-0.0.12.tgz
+  hive-dsh-evolution-0.0.13.tgz
+  hive-dsh-helm-0.0.5.tgz
   hive-dsh-hivemind-0.0.6.tgz
   hive-dsh-painpoints-0.0.6.tgz
   hive-dsh-tools-0.0.7.tgz
@@ -432,7 +434,8 @@ if [ "$HAS_KIT_TARBALLS" = "1" ] && [ "${DSH_HIVE_GIT_MODE:-0}" != "1" ]; then
     file:./hive-dsh-agents-0.0.9.tgz
     file:./hive-dsh-board-0.1.12.tgz
     file:./hive-dsh-dream-archive-0.0.5.tgz
-    file:./hive-dsh-evolution-0.0.12.tgz
+    file:./hive-dsh-evolution-0.0.13.tgz
+    file:./hive-dsh-helm-0.0.5.tgz
     file:./hive-dsh-hivemind-0.0.6.tgz
     file:./hive-dsh-painpoints-0.0.6.tgz
     file:./hive-dsh-tools-0.0.7.tgz
