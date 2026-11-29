@@ -359,11 +359,11 @@ NODE
 # exact keys it prints (upstream, 11.24 verified) — the fallback targets
 # pnpm 10.x or >=12.0 only.
 KIT_TARBALLS=(
-  hive-dsh-agents-0.0.9.tgz
+  hive-dsh-agents-0.0.10.tgz
   hive-dsh-board-0.1.12.tgz
   hive-dsh-dream-archive-0.0.5.tgz
   hive-dsh-evolution-0.0.13.tgz
-  hive-dsh-helm-0.0.5.tgz
+  hive-dsh-helm-0.0.6.tgz
   hive-dsh-hivemind-0.0.6.tgz
   hive-dsh-painpoints-0.0.6.tgz
   hive-dsh-tools-0.0.7.tgz
@@ -425,17 +425,17 @@ if [ "$HAS_KIT_TARBALLS" = "1" ] && [ "${DSH_HIVE_GIT_MODE:-0}" != "1" ]; then
   # Relative specs ONLY, and the add must run with the profile as the pnpm
   # cwd. Absolute file: args get re-anchored through the dsh plugin-manager
   # chain with the profile name injected as a phantom segment (observed:
-  # "…/profiles/web/web/hive-dsh-agents-0.0.9.tgz", and "hive/hive/…"
+  # "…/profiles/web/web/hive-dsh-agents-0.0.10.tgz", and "hive/hive/…"
   # before it) — relative "./x.tgz" args resolve against the manifest's own
   # dir and never travel through that code. The updater therefore `cd`s
   # into the profile (restoring cwd after) and the plugin-manager's own
   # rel-spec anchoring against the caller cwd is bypassed by the cd.
   SPECS=(
-    file:./hive-dsh-agents-0.0.9.tgz
+    file:./hive-dsh-agents-0.0.10.tgz
     file:./hive-dsh-board-0.1.12.tgz
     file:./hive-dsh-dream-archive-0.0.5.tgz
     file:./hive-dsh-evolution-0.0.13.tgz
-    file:./hive-dsh-helm-0.0.5.tgz
+    file:./hive-dsh-helm-0.0.6.tgz
     file:./hive-dsh-hivemind-0.0.6.tgz
     file:./hive-dsh-painpoints-0.0.6.tgz
     file:./hive-dsh-tools-0.0.7.tgz
