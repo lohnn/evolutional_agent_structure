@@ -58,6 +58,8 @@ import {
   roleDenialReason,
   illegalHandsReason,
   illegalHelmsmanChildReason,
+  RESERVED_TRANSPORT_TOOLS,
+  displayName,
   type RolePresetId,
 } from "./roles.js"
 
@@ -153,17 +155,50 @@ export function apply(ctx: GateCtx) {
   }
 
   /**
-   * Build the role's execution guard: exact allowed-name set. Anything else —
-   * late global HMR additions, agent-owned registrations, shadowing scoped
-   * tools, reserved PTC transports — is denied with the role policy as the
-   * model-facing reason. Guards are monotonic denials checked for every
-   * execution in this scope chain (dsh-tool contracts).
+   * Build the role's execution guard: exact allowed-name set. Guards are
+   * monotonic denials checked for every execution in this scope chain
+   * (dsh-tool contracts).
+   *
+   * GUARANTEE — "an allowed tool is never wrong-denied; a denied tool refuses
+   * always": the mask + guard install inside the agent/created serial window,
+   * which the host completes before the agent is drivable, so no batch
+   * (however early, however parallel) can be admitted pre-mask, and the
+   * admission-time verdicts below depend only on the live registry state.
+   *
+   * Not-allowed names are adjudicated by what the executing agent can actually
+   * resolve (2026-11-29 live incident): a name that matches NO registered tool
+   * — none in the live global census, not reserved-transport, not resolvable
+   * on the agent (agent-owned/late registrations stay resolvable) — is a
+   * malformed tool call, refused with the harness's honest `unknown tool`
+   * wording, not role-policy text (a corrupted name once carried 2.7k chars of
+   * model prose and the echo made the child misreport the refusal). It is
+   * still a refusal: the unknown path never slips past this guard, and a name
+   * absent from every registry face cannot dispatch anything.
    */
-  function buildRoleGuard(role: RolePresetId): (execution: { name: string }) => { reason: string } | undefined {
+  function buildRoleGuard(role: RolePresetId): (execution: { name: string; agent?: Agent | undefined }) => { reason: string } | undefined {
     const allowed = new Set(ROLE_ALLOWED_TOOLS[role])
     return (execution) => {
       if (allowed.has(execution.name)) return undefined
-      return { reason: roleDenialReason(role, execution.name) }
+      // Real-tool adjudication, fail-closed: any read failure — or a missing
+      // executing-agent face, where the gate cannot prove the name matches no
+      // tool — keeps role authority on the refusal rather than widening the
+      // wording.
+      const known = (() => {
+        try {
+          if (RESERVED_TRANSPORT_TOOLS.includes(execution.name)) return true
+          if (ctx.tools.definitions().some((def) => def.name === execution.name)) return true
+          if (execution.agent === undefined) return true
+          return ctx.tools.get(execution.name, execution.agent) !== undefined
+        } catch {
+          return true
+        }
+      })()
+      if (known) return { reason: roleDenialReason(role, execution.name) }
+      return {
+        reason:
+          `unknown tool "${displayName(execution.name)}" — the call named no tool on this agent's surface ` +
+          "(refused by the HELM role gate; a malformed or missing tool name is not a role-policy violation, and unapproved names are never executed)",
+      }
     }
   }
 

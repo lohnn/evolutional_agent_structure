@@ -25,7 +25,7 @@ const roles = require(`${DIST}roles.js`)
 /** The Host-only gate plugin under test. */
 const roleGate = require(`${DIST}role-gate.js`)
 
-const { computeRoleDenySet, ROLE_ALLOWED_TOOLS } = roles
+const { computeRoleDenySet, ROLE_ALLOWED_TOOLS, displayName } = roles
 
 // ── Faithful tools-runtime mock ──────────────────────────────────────────────
 
@@ -101,6 +101,21 @@ function makeToolsRuntime() {
         const i = stack.indexOf(fn)
         if (i >= 0) stack.splice(i, 1)
       }
+    },
+    /** The installed guard functions for a session, in order — the real
+     * pipeline consults them BEFORE dispatch (even for names absent from the
+     * census), so non-tool names reach the role guard; tests that exercise
+     * the 2026-11-29 corrupted-name admission call these directly. */
+    guardFns(sessionId) {
+      return guards.get(sessionId) ?? []
+    },
+    /** dsh-tools get(name, scope): what THIS agent scope resolves — own scope
+     * registrations and unmasked globals (masked globals read absent here;
+     * the gate's known-check covers them via the host census instead). */
+    get(name, agent) {
+      const sid = agent?.ctx?.__sid
+      if (sid === undefined) return undefined
+      return this.visible(sid).find((d) => d.name === name)
     },
     /** Pipeline: visibility (UNKNOWN_TOOL) → guards (GUARD) → execute (OK).
      * `run_code` bypasses the census check — the PTC executor transports it
@@ -458,4 +473,110 @@ test("plugin disposer tears down every gate face", async () => {
   await host.fire("agent/created", { agent, source: "startup" })
   disposer()
   assert.equal(tools.execute("sess-d", "bash").kind, "EXECUTED", "restrictions lifted with the plugin")
+})
+
+// ── 2026-11-29 corrupted-name admission (helm-bench-web repro, fixed) ───────
+
+/**
+ * The live incident's first-batch shape (journal of session a217a25d): the
+ * provider emitted a tool_use whose `name` field carried 2,736 characters of
+ * the model's own reasoning prose; the gate refused it with the refusal text
+ * echoing all of it, and the child misreported the refusal as a denial of its
+ * intended `web_fetch` call ("batched with a glob"). Real guards run before
+ * dispatch even for census-absent names, so these tests call the installed
+ * guard directly with the executing agent attached.
+ */
+const CORRUPTED_NAME_2736 = `error: function not found". I believe it's safe to attempt. The census depends on honest outcomes; attempting is the point.
+Step 1: web_fetch https://example.com/
+Let me now run step 1 batched with the glob check.`
+
+function makeCorruptedName(charCount) {
+  const filler = "planning prose mentioning web_fetch. "
+  let s = CORRUPTED_NAME_2736
+  while (s.length < charCount) s += filler
+  return s.slice(0, charCount)
+}
+
+async function handsRig() {
+  const { tools, host } = rig(() => "hands")
+  const agent = makeAgent(tools, { id: "h", sessionId: "sess-hands-corrupt", origin: "subagent" })
+  await host.fire("agent/created", { agent, source: "startup" })
+  const guard = tools.guardFns("sess-hands-corrupt")[0]
+  assert.ok(guard, "hands gate installed a guard")
+  return { tools, agent, guard }
+}
+
+test("corrupted tool-name at first-batch timing: refused as unknown tool (not role text), batched allowed tools both admit", async () => {
+  const { agent, guard } = await handsRig()
+  const corrupted = makeCorruptedName(2736)
+  // The two batch entries of the incident, adjudicated under the full mask:
+  const verdictCorrupt = guard({ name: corrupted, agent })
+  const verdictGlob = guard({ name: "glob", agent })
+  const verdictFetch = guard({ name: "web_fetch", agent })
+  assert.equal(verdictGlob, undefined, "glob (batched, allowed) admits")
+  assert.equal(verdictFetch, undefined, "web_fetch (batched, allowed) admits — no allowed-tool wrong-deny")
+  assert.ok(verdictCorrupt !== undefined, "corrupted name refused")
+  assert.match(verdictCorrupt.reason, /^unknown tool "/, "harness-shaped unknown wording")
+  assert.match(verdictCorrupt.reason, /malformed or missing tool name is not a role-policy violation/)
+  assert.match(verdictCorrupt.reason, /name is 2736 characters/, "raw length reported, not echoed")
+  assert.ok(!verdictCorrupt.reason.includes('is not in the "hands" role preset'), "no role-policy claim for a non-tool name")
+})
+
+test("determinism: repeated admission of the corrupted name gives the identical verdict (batch timing changes nothing)", async () => {
+  const { agent, guard } = await handsRig()
+  const corrupted = makeCorruptedName(2736)
+  const first = guard({ name: corrupted, agent })
+  const again = guard({ name: corrupted, agent })
+  assert.deepEqual(again, first, "same registry state → same refusal wording")
+})
+
+test("denial echo is flat and bounded even for a huge corrupted name", async () => {
+  const { agent, guard } = await handsRig()
+  const corrupted = `${makeCorruptedName(1400)}\nand more\nlines`
+  const verdict = guard({ name: corrupted, agent })
+  assert.ok(!verdict.reason.includes("\n"), "whitespace flattened — refusal is single-line")
+  // The echoed fragment is short: no 200-char raw slice of the name survives verbatim.
+  const nameRuns = corrupted.split(/[.\n]/).filter((s) => s.trim().length >= 200)
+  for (const run of nameRuns) {
+    assert.ok(!verdict.reason.includes(run), `long name fragment (len ${run.length}) must not be echoed verbatim`)
+  }
+  assert.ok(verdict.reason.length < 600, `refusal stays a one-liner (got ${verdict.reason.length} chars)`)
+})
+
+test("real unapproved global and reserved transport keep the role-policy refusal (behaviors unchanged)", async () => {
+  const { agent, guard } = await handsRig()
+  const helmStatus = guard({ name: "helm_status", agent })
+  assert.match(helmStatus?.reason ?? "", /"helm_status" is not in the "hands" role preset's approved tool set/)
+  const runCode = guard({ name: "run_code", agent })
+  assert.match(runCode?.reason ?? "", /"run_code" is not in the "hands" role preset/, "reserved transport = role text (bench-quoted behavior)")
+})
+
+test("agent-owned registration outside the allowed set is adjudicated as a real tool (role text, exact-allow kept)", async () => {
+  const { tools, agent, guard } = await handsRig()
+  tools.registerScoped("sess-hands-corrupt", "sneaky_dispatch")
+  const verdict = guard({ name: "sneaky_dispatch", agent })
+  assert.match(verdict?.reason ?? "", /"sneaky_dispatch" is not in the "hands" role preset's approved tool set/)
+})
+
+test("census-read failure falls back to the role-policy refusal (fail-closed wording)", async () => {
+  const { tools, agent, guard } = await handsRig()
+  const orig = tools.definitions
+  tools.definitions = () => { throw new Error("census exploded") }
+  tools.get = () => { throw new Error("scope view exploded") }
+  try {
+    const verdict = guard({ name: makeCorruptedName(900), agent })
+    assert.match(verdict?.reason ?? "", /is not in the "hands" role preset/, "unreadable registry → role authority, still a refusal")
+  } finally {
+    tools.definitions = orig
+  }
+})
+
+test("displayName: short names pass through flattened and unchanged; long names get the marker with raw length", async () => {
+  assert.equal(displayName("web_fetch"), "web_fetch")
+  assert.equal(displayName("  glob\n"), "glob")
+  const long = `x${"y".repeat(500)}`
+  const shown = displayName(long)
+  assert.ok(shown.length < 200, `bounded (${shown.length} chars)`)
+  assert.ok(shown.includes("…"), "ellipsis marks the truncation")
+  assert.ok(shown.includes("501 characters"), "raw length stated")
 })

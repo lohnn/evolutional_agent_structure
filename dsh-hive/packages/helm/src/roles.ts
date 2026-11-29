@@ -127,10 +127,27 @@ export function computeRoleDenySet(role: RolePresetId, globalNames: readonly str
   )
 }
 
+/**
+ * Bound a tool name for model-facing refusal text. A corrupted tool_use can
+ * carry a name of arbitrary length (2026-11-29 live incident: the provider
+ * emitted a 2,736-character NAME field full of the model's own reasoning
+ * prose; echoing it verbatim inside the refusal let the denial restate
+ * policy-shaped text and made the child misreport the refusal as a denial of
+ * its intended `web_fetch` call). Refusal text therefore echoes a flattened,
+ * bounded prefix and states the raw length.
+ */
+const MAX_NAME_ECHO = 80
+
+export function displayName(name: string): string {
+  const flat = name.replace(/\s+/g, " ").trim()
+  if (flat.length <= MAX_NAME_ECHO) return flat
+  return `${flat.slice(0, MAX_NAME_ECHO - 1)}… (name is ${name.length} characters — malformed tool call)`
+}
+
 /** Model-facing reason a role tool call is refused (deny-with-explanation). */
 export function roleDenialReason(role: RolePresetId, name: string): string {
   return (
-    `Refused by the HELM role gate: "${name}" is not in the "${role}" role preset's approved tool set. ` +
+    `Refused by the HELM role gate: "${displayName(name)}" is not in the "${role}" role preset's approved tool set. ` +
     `The "${role}" surface is policy — request work through your role's channels (` +
     (role === HANDS
       ? `Hands have no dispatch or agent-control surfaces; report to your Bosun instead)`
