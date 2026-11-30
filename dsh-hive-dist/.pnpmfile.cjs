@@ -40,7 +40,7 @@ const TARBALL_FILE = (name) => `file:${require("node:path").join(__dirname, name
 
 const TARBALLS = {
   "@hive/dsh-agents": TARBALL_FILE("hive-dsh-agents-0.0.10.tgz"),
-  "@hive/dsh-board": TARBALL_FILE("hive-dsh-board-0.1.13.tgz"),
+  "@hive/dsh-board": TARBALL_FILE("hive-dsh-board-0.1.14.tgz"),
   "@hive/dsh-dream-archive": TARBALL_FILE("hive-dsh-dream-archive-0.0.5.tgz"),
   "@hive/dsh-evolution": TARBALL_FILE("hive-dsh-evolution-0.0.13.tgz"),
   "@hive/dsh-helm": TARBALL_FILE("hive-dsh-helm-0.0.6.tgz"),
