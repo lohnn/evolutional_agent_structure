@@ -8,7 +8,14 @@
  *   package ("../src/lib/board-transitions.js"); `export` added to CSS, buildBadge,
  *   boardControlsHtml, kanbanSection + CardCtx; ONE appended tab-facing function
  *   (renderBoardSection, marked TAB ADDITION — also carries the meta line + build badge
- *   the board section needs under dsh). All other bytes untouched — see the drift test.
+ *   the board section needs under dsh).
+ * RE-AUTHORED 2026-11-30 (operator-ratified rose mark): only the .hb-mark
+ * animation rules in the CSS below were rewritten for the rose family — the
+ * old `.lit`/`g.dreaming` hooks became `.hot` (lit spokes+tips, same breathe
+ * pulse) and `.dream` (the outer dream ring, a slow 20s spin), still gated
+ * behind prefers-reduced-motion in the same block. headerMark's size/jobs are
+ * untouched. (The upstream drift test was retired 2026-11-30 — src/ was
+ * deleted 2026-11-27, so the byte-identity contract it enforced is void.)
  * drift test: dsh-hive/packages/board/test/board-tab-port.test.mjs (normalized byte-identity)
  */
 /**
@@ -687,24 +694,26 @@ ${headIconTags(QUIET_ICON)}
 
 /**
  * The full mark, inline, at header size. This is where the richness belongs —
- * the mesh and the staggered strata are legible here in a way they never are in
- * a 16px tab, so the header gets the real drawing rather than a scaled favicon.
+ * the 8-point rose and the outer dream ring are legible here in a way they
+ * never are in a 16px tab, so the header gets the real drawing rather than a
+ * scaled favicon.
  *
- * `animate: true` emits `class="lit"` / `class="dreaming"` hooks that the page
- * stylesheet pulses — but only inside a `prefers-reduced-motion: no-preference`
- * block, so motion is opt-IN and a user who asked for stillness gets a static
- * mark (see CSS). The favicon is never animated at all (icon.ts header).
+ * `animate: true` emits `class="hot"` (lit spokes + tips) / `class="dream"`
+ * (the ring, while dreaming) hooks that the page stylesheet animates — the
+ * spokes breathe, the dreaming ring creeps through a slow 20s rotation — but
+ * only inside a `prefers-reduced-motion: no-preference` block, so motion is
+ * opt-IN and a user who asked for stillness gets a static mark (see CSS). The
+ * favicon is never animated at all (icon.ts header).
  */
 function headerMark(icon: IconState): string {
   return `<span class="hb-mark">${fullMarkSvg(icon, {
     idPrefix: "hdr",
     animate: true,
-    // 40, not 34: rasterised at true pixel size the mesh nodes only separate
-    // cleanly from ~40px up (34 was legible but crowded, and the bottom stratum
-    // crept into the panel edge). Still small enough to sit on the 1.3rem h1
-    // baseline. The design's "180px+" guidance is about the FULL mark being the
-    // richer drawing, not a hard floor — the floor is where the mesh muddies,
-    // which is why the reduced mark exists for 16/32.
+    // 40px, kept from the ported header: at ~40px the rose's thin
+    // intercardinal points read crisply inside the panel frame (the ported
+    // comment's mesh-muddy-below-34 math belonged to the retired drawing; the
+    // rose holds cleanly at this exact size). Still small enough to sit on the
+    // 1.3rem h1 baseline.
     size: 40,
     title: `HELM Chart — ${iconLabel(icon)}`,
   })}</span>`
@@ -742,16 +751,21 @@ h1 .phase { color:#8b949e; font-weight:400; font-size:.85rem; margin-left:.6rem;
 /* The full mark beside the <h1> (icon.ts). Unlike the favicon — which is a
    static data: URI by decision, since browsers won't animate SVG favicons and
    background tabs clamp timers to ~1fps — this is a real element in the
-   document, so the lit mesh and a dreaming stratum may breathe. Motion is
+   document, so the lit rose spokes and a dreaming ring may breathe. Motion is
    OPT-IN: everything below sits inside prefers-reduced-motion:no-preference,
    so a user who asked for stillness gets the identical mark, held still. */
 .hb-mark { display:inline-flex; flex:0 0 auto; line-height:0; }
 .hb-mark svg { display:block; }
 @media (prefers-reduced-motion: no-preference) {
-  .hb-mark svg .lit { animation:mark-breathe 2.4s ease-in-out infinite; }
-  .hb-mark svg g.dreaming { animation:mark-breathe 3.4s ease-in-out infinite; }
+  .hb-mark svg .hot { animation:mark-breathe 2.4s ease-in-out infinite; }
+  .hb-mark svg .dream { animation:mark-spin 20s linear infinite; transform-box:fill-box; transform-origin:center; }
 }
 @keyframes mark-breathe { 50% { opacity:.55; } }
+/* The dreaming rose ring: a slow 20s rotation — the dashed ring visibly
+   creeps around its centre. transform-box:fill-box pins the origin to the
+   circle's own centre regardless of where the rose centre sits in the
+   viewBox (30, not 32 — a touch high, as candB drew it). */
+@keyframes mark-spin { to { transform:rotate(360deg); } }
 h2 { font-size:1.05rem; margin:2rem 0 .8rem; border-bottom:1px solid #21262d; padding-bottom:.4rem; }
 h2 .count { color:#8b949e; font-weight:400; font-size:.85rem; }
 .meta { color:#8b949e; font-size:.8rem; margin-top:.3rem; }

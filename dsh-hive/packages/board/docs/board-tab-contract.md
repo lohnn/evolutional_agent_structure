@@ -230,14 +230,16 @@ Two build facts pinned here because they were DISCOVERED, not assumed:
     fixed positioning escapes transformed panel ancestors; dead `Open ↗` links route into the
     drawer instead of soft-navigating the shell away).
   - Slice 3C — the panel-head mark: `stampPanelMark()` in the same `icon-driver.ts` stamps the
-    ported FULL mark (`fullMarkSvg`, `idPrefix:"hvbp"`, `animate:true`, 34 px shell-size) into
+    rose FULL mark (`fullMarkSvg`, `idPrefix:"hvbp"` (retained knob), `animate:true`, 34 px shell-size) into
     `.hvb-head-row > #hvb-panel-mark` at the panel's top-left — OUTSIDE the morph root, stamped
     on the engine's 15 s tick AND the driver's 30 s tick, state-keyed so innerHTML is only
     rewritten on state CHANGE (no churn, no animation restarts). Same `deriveBoardIcon` mapping
     as the favicon — mark, favicon and board truth can never disagree. Zero host-route changes;
-    zero new head surfaces (the mark lives in the panel DOM; the breathe keyframes + reduced-motion
-    gate are the already-ported `mark-breathe` CSS). Emitted guard asserts the holder, the
-    `class="lit"` hook, the keyframes, and the id namespace.
+    zero new head surfaces (the mark lives in the panel DOM). MARK FAMILY RE-AUTHORED
+    2026-11-30 (operator-ratified compass rose, candB): lit spokes+tips breathe via the
+    `mark-breathe` keyframes and the dreaming ring spins via `mark-spin` (20 s), both gated by
+    the reduced-motion block in render.ts's CSS. Emitted guard asserts the holder, the
+    `class="hot"` / `class="dream"` hooks, the keyframes, and the retained id prefix.
   - Slice 3D — the derivation's ground truth is LIVE AGENTS, not lane counts. The index payload
     GROWS `activity: { runningAgents, sampledAt, feedAvailable }` (no other field changed; the
     item route is untouched). Mapping: `runningAgents > 0 ⇒ active (breathe), else quiet` — the
@@ -289,8 +291,8 @@ Two build facts pinned here because they were DISCOVERED, not assumed:
     (ledger unreadable/absent) is VISIBLE: `ledgerAvailable:false` and nobody is called HIVE.
     COLOR MECHANICS (authored, ported bytes locked): the muted tier re-accents the SAME ported
     SVG by swapping the amber accent hex for `#866d3c` (string replace in the driver — neither
-    `icon.ts` nor `render.ts` bytes change; the am hex only paints the active accent and a
-    dreaming stratum, and dreaming is structurally false under dsh). Reduced-motion gating
+    `icon.ts` nor `render.ts` bytes change; the am hex only paints the active accent and the
+    dreaming ring, and dreaming is structurally false under dsh). Reduced-motion gating
     carries over (port CSS). The as-of tooltip NAMES the tier: "N HIVE agents running" /
     "N other agents running · no HIVE session active" / "quiet — nothing running", each with
     the sampled stamp. Host-side tier tests: hive-only, ambient-only (1 HIVE + 2 others), blind

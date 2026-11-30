@@ -140,10 +140,11 @@ function refreshIfVisible(): void {
 
 // ── the panel header mark (slice 3C, derivation now slice 3D) ─────────────────
 // SAME mapping as the favicon (deriveBoardIcon) — mark, favicon and the live
-// agents truth can never disagree. The mark is the ported FULL drawing: mesh
-// nodes breathe via the ported mark-breathe keyframes, gated by
-// prefers-reduced-motion in the ported CSS. idPrefix "hvbp" namespaces its
-// clip ids; the favicon never collides (data: URI = isolated document).
+// agents truth can never disagree. The mark is the rose FULL drawing
+// (re-authored 2026-11-30, operator-pick candB): lit spokes breathe via the
+// mark-breathe keyframes, gated by prefers-reduced-motion in the CSS. idPrefix
+// "hvbp" is the retained namespacing knob; the favicon never collides (data:
+// URI = isolated document).
 
 let lastPanelState = ""
 
