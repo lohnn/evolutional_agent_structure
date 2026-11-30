@@ -17,7 +17,12 @@
  */
 /**
  * hive-board's icon identity — a two-tier mark family, plus the derivation that
- * makes it a live status surface.
+ * makes it a live status surface. Two tiers, THREE consuming surfaces: the
+ * page-header mark (full tier), the favicon (reduced tier), and since the
+ * 2026-11-30 sidebar migration the HELM Chart row glyph in the dsh sidebar
+ * rail (reduced tier again — the sidebar glyph finally draws the rose; the
+ * retired slice-2 kanban mark was the family's one remaining unmigrated
+ * surface, see sidebarMarkSvg).
  *
  * ── BROWSER-SAFE (I-192 bundle boundary) ────────────────────────────────────
  * Pure string/geometry math with type-only imports. render.ts (shared) and
@@ -38,6 +43,10 @@
  *                      sidebar-tuned draft). No thin spokes in this tier: at
  *                      16px a hairline rasterises out of existence, so every
  *                      stroke stays at or above ~1px raster weight.
+ *   sidebarMarkSvg() — 16/18/20px (the dsh sidebar rail row): the SAME coarse
+ *                       drawing at its home rail width, plus the slot's
+ *                       `active` emphasis (below). One drawing, three sizes —
+ *                       no third geometry was invented for the rail.
  *
  * The rose geometry is candB's, kept as-shown (points, tip sweep, ring weights)
  * from the showcase the operator signed off; the rounded panel frame both
@@ -65,6 +74,10 @@
  *    was invisible at 16px anyway. The favicon is static. (The HEADER mark may
  *    animate — that's CSS on a real element, see render.ts, gated behind
  *    prefers-reduced-motion.)
+ *  • NO ANIMATED SIDEBAR GLYPH. The sidebar re-renders on every shell render
+ *    (panel switch, list change — the factory is called fresh each time), so
+ *    animation could not keep steady pacing there anyway; the rail glyph is
+ *    static. The family's one animated surface stays the header mark.
  *  • NO COUNT IN THE ICON. ×1 and ×3 lit points are pixel-identical at 16px.
  *    The count channel lives in document.title instead — `(2) HELM Chart …`.
  *
@@ -361,7 +374,7 @@ export function fullMarkSvg(
   )
 }
 
-// ── The reduced mark (16/32px — the favicon) ────────────────────────────────
+// ── The reduced mark (16/32px — the favicon; also the sidebar row glyph) ────
 
 /** The reduced rose's 4 cardinal points (offset ±12 / ±14 — the sidebar draft). */
 const ROSE4_PTS: ReadonlyArray<readonly [number, number]> = [
@@ -384,9 +397,19 @@ const ROSE4_PTS: ReadonlyArray<readonly [number, number]> = [
  * bottom channel still reads on a light-background tab strip where the
  * amber/dim contrast is weakest.
  */
-export function reducedMarkSvg(icon: IconState, opts: { idPrefix?: string } = {}): string {
-  const { idPrefix = "hbr" } = opts
-  void idPrefix // retained for caller-shape stability — nothing to clip here
+/**
+ * The coarse tier's shared emit path — ONE drawing law for the favicon and the
+ * sidebar rail (drift between the two surfaces would be invisible until
+ * someone compares them side by side). `w` is the intrinsic pixel size (the
+ * 64-box scales to fit); `ringOpacity` is the structural ring's dimness — the
+ * ONE knob the sidebar's `active` emphasis may turn (see sidebarMarkSvg).
+ */
+function emitReducedRose(
+  icon: IconState,
+  opts: { w?: number; ringOpacity?: string } = {},
+): string {
+  const w = opts.w ?? 64
+  const ringOpacity = opts.ringOpacity ?? ".55"
   const accent = accentFor(icon.session)
 
   // Count channel: never drawn as distinct weights at 16px (×1 and ×3 are
@@ -398,7 +421,7 @@ export function reducedMarkSvg(icon: IconState, opts: { idPrefix?: string } = {}
   // dreaming; the quiet ring reuses the structural divider grey, barely on.
   const ring = icon.dreaming
     ? `<circle cx="32" cy="30" r="19.5" fill="none" stroke="${C.amber}" stroke-width="3.6" stroke-dasharray="5 3" opacity=".95"/>`
-    : `<circle cx="32" cy="30" r="18" fill="none" stroke="${C.divider}" stroke-width="2.6" opacity=".55"/>`
+    : `<circle cx="32" cy="30" r="18" fill="none" stroke="${C.divider}" stroke-width="2.6" opacity="${ringOpacity}"/>`
 
   let rose = ""
   for (let i = 0; i < ROSE4_PTS.length; i++) {
@@ -416,12 +439,46 @@ export function reducedMarkSvg(icon: IconState, opts: { idPrefix?: string } = {}
   rose += `<circle cx="32" cy="30" r="2.2" fill="${C.divider}"/>`
 
   return (
-    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">` +
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="${w}" height="${w}">` +
     `<rect x="3" y="3" width="58" height="58" rx="13" fill="${C.panel}" stroke="${C.border}" stroke-width="2"/>` +
     ring +
     rose +
     `</svg>`
   )
+}
+
+export function reducedMarkSvg(icon: IconState, opts: { idPrefix?: string } = {}): string {
+  const { idPrefix = "hbr" } = opts
+  void idPrefix // retained for caller-shape stability — nothing to clip here
+  return emitReducedRose(icon)
+}
+
+/**
+ * The SIDEBAR row glyph (2026-11-30 — the family's last kanban surface
+ * migrated): the coarse tier at its home rail size, plus the dsh sidebar's
+ * `active` flag. The subtle choices are documented, not implicit:
+ *
+ *  • `size` (default 20 — the retired kanban glyph's box) is honoured as the
+ *    SVG's intrinsic width/height; the slot hands 16 (wide rail) / 18
+ *    (collapsed). At 20px raster the drawing's load-bearing strokes clear
+ *    ~1px (spokes 5/64·20 ≈ 1.56px, dream ring ≈ 1.13px) — the same weights
+ *    validated at the favicon's 16px, which renders them thinner still.
+ *  • `active` (this row's panel is the open one) is a SELECTION signal, not a
+ *    board state, so it may only firm the structural ring: quiet-ring opacity
+ *    .55 → .8, same divider grey — zero new colours (the palette rule above).
+ *    The spoke accents and the dreaming ring are NEVER touched by `active` —
+ *    a lit row must keep reading as the amber/red session channel, and the
+ *    dream ring's own contrast already dominates when dreaming.
+ *  • Static, per the module rule above: no class hooks, no animation — the
+ *    sidebar re-renders per shell render, and the family's one animated
+ *    surface stays the header mark.
+ */
+export function sidebarMarkSvg(
+  icon: IconState,
+  opts: { size?: number; active?: boolean } = {},
+): string {
+  const size = typeof opts.size === "number" && isFinite(opts.size) ? opts.size : 20
+  return emitReducedRose(icon, { w: size, ringOpacity: opts.active ? ".8" : ".55" })
 }
 
 // ── Favicon href + document title ───────────────────────────────────────────

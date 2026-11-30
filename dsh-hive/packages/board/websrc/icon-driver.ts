@@ -107,6 +107,18 @@ function reaccent(svg: string): string {
 let bound = false
 let lastHref = ""
 
+// One derivation, every surface (2026-11-30, the sidebar migration): each poll
+// derives the icon state ONCE and every drawing surface reads the same result —
+// favicon, panel-head mark and the sidebar rail glyph (via the engine's
+// ICON_SVG in client-main.ts). Until the first poll lands this stays the quiet
+// default: absence of evidence renders dim, never busy (W-097's law).
+let lastDerived: IconState = { session: "quiet", dreaming: false, count: 0 }
+
+/** The most recent derived icon state — one truth shared by every surface. */
+export function derivedIcon(): IconState {
+  return lastDerived
+}
+
 function stampFavicon(activity: Activity | undefined): void {
   const link = document.getElementById(LINK_ID) as HTMLLinkElement | null
   if (!link) return // disposer ran (plugin unmounted) — keep quiet
@@ -127,6 +139,7 @@ async function poll(): Promise<void> {
     if (!payload || typeof payload !== "object" || payload.ok !== true) return
     const state = adapterState(payload)
     const activity = state.activity
+    lastDerived = deriveBoardIcon(activity)
     stampFavicon(activity)
     stampPanelMark(activity)
   } catch {

@@ -8,6 +8,12 @@
 // and reducedMarkSvg the coarse 4-point favicon rose. The derivation math is
 // UNTOUCHED from the WI-062 port — its assertions here are a tripwire, the
 // proof lives in the untouched ported edit history.
+//
+// 2026-11-30 sidebar migration: sidebarMarkSvg joins (the HELM Chart rail row
+// draws the coarse rose; the slice-2 kanban rectangle mark is deleted from
+// client-main.ts). No kanban geometry asserts existed anywhere in this suite
+// before — the sidebar surface was untested — so these asserts are ADDED for
+// the new export, not migrated from kanban ones.
 import assert from "node:assert/strict"
 import test from "node:test"
 
@@ -21,6 +27,7 @@ import {
   headIconTags,
   iconLabel,
   reducedMarkSvg,
+  sidebarMarkSvg,
 } from "../websrc/icon.ts"
 
 const ACTIVE = { session: "active", dreaming: false, count: 2 }
@@ -126,6 +133,76 @@ test("count channel + identity: title carries the count, favicon tag pairs stay 
   assert.ok(headIconTags(QUIET).includes(`<meta name="theme-color" content="${THEME_COLOR}">`))
   assert.match(iconLabel(INTERVENE), /^intervention required/)
   assert.match(iconLabel(DREAMING), /· dreaming$/)
+})
+
+// ── the sidebar tier (2026-11-30): the rail row draws the rose ────────────────
+
+// Every hex the family is allowed to paint with (the icon.ts palette C) — the
+// sidebar tier may introduce ZERO new colours (module rule).
+const FAMILY_HEXES = new Set([
+  "#0d1117", "#161b22", "#30363d", "#484f58", "#8b949e", "#d29922", "#f85149",
+])
+const onlyFamilyColours = (s) =>
+  [...s.matchAll(/#[0-9a-f]{6}/g)].map((m) => m[0]).every((h) => FAMILY_HEXES.has(h))
+
+test("sidebar glyph: 4-point rose at rail size — 4 spokes/tips, one ring, panel canvas, size honoured", () => {
+  const s = sidebarMarkSvg(QUIET, { size: 18 })
+  assert.equal(count(s, /<line x1="32" y1="30"/g), 4, "4 coarse points")
+  assert.equal(count(s, /<polygon points="/g), 4, "4 triangular tips")
+  assert.equal(count(s, /<circle cx="32" cy="30" r="2.2"/g), 1, "centre rivet")
+  assert.equal(count(s, /<circle /g), 2, "one ring + the rivet, exactly")
+  assert.ok(s.includes('width="18" height="18"'), "intrinsic size honoured (slot hands 16/18)")
+  assert.ok(sidebarMarkSvg(QUIET).includes('width="20" height="20"'), "default 20 — the retired kanban box")
+  assert.ok(s.includes('<rect x="3" y="3" width="58" height="58" rx="13"'), "rounded panel canvas kept")
+  assert.match(s, /viewBox="0 0 64 64"/)
+  // the coarse tier's stroke law: bold spokes only, nothing hairline
+  assert.equal(count(s, /stroke-width="5"/g), 4, "4 uniform bold spokes")
+  assert.ok(!/stroke-width="1\.[0-9]"/.test(s), "no thin full-mark spoke weights")
+  assert.ok(!s.includes("class="), "static by rule — no animation hooks in the rail")
+  assert.ok(onlyFamilyColours(s), "zero new colours")
+})
+
+test("sidebar channels: amber active / red intervene / grey quiet, lit N→E→S→W by count", () => {
+  // the coarse rose's points are [32,16]/[44,30]/[32,44]/[20,30] — N is y=16,
+  // NOT the full mark's y=11
+  assert.ok(
+    sidebarMarkSvg(ACTIVE).includes('x2="32" y2="16" stroke="#d29922" stroke-width="5"'),
+    "N cardinal lit amber when active",
+  )
+  assert.ok(sidebarMarkSvg(INTERVENE).includes('x2="32" y2="16" stroke="#f85149"'), "intervene red")
+  assert.ok(sidebarMarkSvg(QUIET).includes('x2="32" y2="16" stroke="#484f58"'), "quiet grey")
+  const n2 = sidebarMarkSvg({ ...ACTIVE, count: 2 })
+  assert.ok(n2.includes('x2="44" y2="30" stroke="#d29922"'), "E lit at count 2")
+  const q = sidebarMarkSvg(QUIET)
+  assert.equal(count(q, /stroke="#d29922"/g), 0, "quiet lights nothing")
+})
+
+test("sidebar `active`: firms ONLY the structural ring (.55→.8 — no new colour, channels untouched)", () => {
+  const off = sidebarMarkSvg(QUIET, { active: false })
+  const on = sidebarMarkSvg(QUIET, { active: true })
+  assert.ok(off.includes('stroke="#8b949e" stroke-width="2.6" opacity=".55"'), "inactive ring dim")
+  assert.ok(on.includes('stroke="#8b949e" stroke-width="2.6" opacity=".8"'), "active ring firmed, same grey")
+  // everything else byte-identical: opacity lives only on the ring in this tier
+  assert.equal(off.replace('opacity=".55"', 'opacity=".8"'), on, "active changed nothing but the ring")
+  // the dreaming ring is a channel — it must not bend to selection
+  assert.equal(
+    sidebarMarkSvg(DREAMING, { active: true }),
+    sidebarMarkSvg(DREAMING, { active: false }),
+    "dreaming ring untouched by active",
+  )
+  assert.ok(
+    sidebarMarkSvg(DREAMING, { active: true }).includes(
+      'stroke="#d29922" stroke-width="3.6" stroke-dasharray="5 3" opacity=".95"',
+    ),
+    "dream ring stays amber, dashed, grown",
+  )
+  assert.ok(onlyFamilyColours(on), "active introduces zero new colours")
+})
+
+test("sidebar parity: size-64 inactive drawing is BYTE-IDENTICAL to the favicon's reduced mark (one family)", () => {
+  for (const icon of [QUIET, ACTIVE, INTERVENE, DREAMING]) {
+    assert.equal(sidebarMarkSvg(icon, { size: 64, active: false }), reducedMarkSvg(icon), JSON.stringify(icon))
+  }
 })
 
 // ── derivation tripwire: the rose did not touch deriveIconState ───────────────
