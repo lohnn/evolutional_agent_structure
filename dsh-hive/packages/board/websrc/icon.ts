@@ -14,26 +14,36 @@
  * the drift test's upstream comparisons were retired with it (emitted-bundle
  * guards in that file remain live). The DERIVATION below is untouched from
  * the port; only the geometry and its documentation were replaced.
+ *
+ * 2026-12-02 (the V2 wave): the SIDEBAR tier is superseded again — the
+ * operator picked the V2 needle pair (scratch/naming/sidebar-glyph-v2.html,
+ * ratified render sidebar-glyph-v2.png): a transparent, currentColor-
+ * structured compass-needle drawing that replaces the paneled coarse rose at
+ * the rail. In the same pass the rose centre moved cy 30 → 32 — the operator
+ * eyeballed the 2px-high offset (candB drew the rose high), and the favicon +
+ * panel-head mark re-centre with it: every point table below is now OFFSETS
+ * from the ONE ROSE const, so the centre lands in a single truth.
  */
 /**
  * hive-board's icon identity — a two-tier mark family, plus the derivation that
- * makes it a live status surface. Two tiers, THREE consuming surfaces: the
- * page-header mark (full tier), the favicon (reduced tier), and since the
- * 2026-11-30 sidebar migration the HELM Chart row glyph in the dsh sidebar
- * rail (reduced tier again — the sidebar glyph finally draws the rose; the
- * retired slice-2 kanban mark was the family's one remaining unmigrated
- * surface, see sidebarMarkSvg).
+ * makes it a live status surface. Two rose tiers + a third, sidebar-specific
+ * drawing: the page-header mark (full tier), the favicon (reduced tier), and
+ * since 2026-12-02 the HELM Chart row glyph in the dsh sidebar rail (the V2
+ * needle pair — its own transparent, currentColor-structured drawing, NOT a
+ * rose tier; see sidebarMarkSvg). The 2026-11-30 migration briefly let the
+ * rail draw the coarse rose; the operator picked the needle design from the
+ * V2 showcase and the sidebar tier moved out of the rose family.
  *
  * ── BROWSER-SAFE (I-192 bundle boundary) ────────────────────────────────────
  * Pure string/geometry math with type-only imports. render.ts (shared) and
  * client.ts (browser) both pull from here; nothing in this module touches node
  * APIs, the filesystem, or the network.
  *
- * ── Two tiers, NOT one icon scaled ──────────────────────────────────────────
+ * ── Two rose tiers + the needle drawing, NOT one icon scaled ────────────────
  * The full rose turns to mush below ~32px (the thin intercardinal points and
  * the ring's dash smear first — same verified-against-real-screenshots rule
  * that retired the old mesh at favicon size; see scratch/favicon-states/).
- * So the family has two DIFFERENT drawings on the same 64×64 viewBox:
+ * So the family ships DIFFERENT drawings on the same 64×64 viewBox:
  *
  *   fullMarkSvg()    — 180px+ (and the page header): the 8-point compass rose
  *                      drawn by the showcase candB — 4 bold cardinal points +
@@ -43,15 +53,19 @@
  *                      sidebar-tuned draft). No thin spokes in this tier: at
  *                      16px a hairline rasterises out of existence, so every
  *                      stroke stays at or above ~1px raster weight.
- *   sidebarMarkSvg() — 16/18/20px (the dsh sidebar rail row): the SAME coarse
- *                       drawing at its home rail width, plus the slot's
- *                       `active` emphasis (below). One drawing, three sizes —
- *                       no third geometry was invented for the rail.
+ *   sidebarMarkSvg() — 16/18/20px (the dsh sidebar rail row): the V2 NEEDLE
+ *                       pair (operator-picked from sidebar-glyph-v2.png) — a
+ *                       transparent, currentColor-structured compass needle
+ *                       with the two sanctioned channel accents. Its own
+ *                       drawing: no panel frame, no rose spokes.
  *
  * The rose geometry is candB's, kept as-shown (points, tip sweep, ring weights)
- * from the showcase the operator signed off; the rounded panel frame both
- * tiers sit in is the mark family's canvas, carried over from the ported
- * drawing (and it is how the sidebar draft was framed when validated).
+ * from the showcase the operator signed off — re-centred 2026-12-02: candB
+ * drew the rose 2px high (cy=30), the whole drawing now hangs off ROSE at
+ * (32,32), and both rose tiers are canvas-centred. The rounded panel frame
+ * the ROSE tiers sit in is the mark family's canvas, carried over from the
+ * ported drawing; the sidebar needle tier has none (the sidebar supplies the
+ * tint).
  *
  * ── TWO independent additive channels ───────────────────────────────────────
  * The whole semantic fits in two places, and they combine freely:
@@ -65,6 +79,10 @@
  *   BOTTOM (the outer ring)               = DREAM state
  *            barely-on structural grey → #d29922 (bigger, bolder, dashed)
  *            while a dream is DREAMING.
+ *
+ * (On the sidebar needle tier the same two channels land on different parts:
+ * TOP = the N-S needle + the hollow centre accent, BOTTOM = the ring — red
+ * still always wins.)
  *
  * There is deliberately no third channel — it collapses at 16px.
  *
@@ -111,24 +129,32 @@ export const THEME_COLOR = C.field
 
 // ── Geometry (the compass rose — showcase candB, operator-approved) ─────────
 
-/** The rose centre — a touch above true centre, as candB drew it. */
-const ROSE = { cx: 32, cy: 30 } as const
+/**
+ * The rose centre — canvas-centred (32,32) as of the 2026-12-02 centering fix.
+ * candB drew the rose 2px high (cy=30); the operator eyeballed the offset, and
+ * the fix landed HERE, in one truth: every point table below is centre-relative
+ * offsets, so the full mark, the favicon rose and the panel-head mark all move
+ * with this const and nothing compensates elsewhere.
+ */
+const ROSE = { cx: 32, cy: 32 } as const
 
 /**
- * The 8 points of the full rose, clockwise from N: the 4 cardinal points
- * (reached at radius 19 — the BOLD spokes) interleaved with the 4
- * intercardinals (offset 13,13 — the THIN spokes). candB's exact table.
+ * The 8 points of the full rose, clockwise from N, as centre-relative OFFSETS:
+ * the 4 cardinal arms (length 19 — the BOLD spokes) interleaved with the 4
+ * intercardinals (offset 13,13 — the THIN spokes). candB's exact table,
+ * re-expressed as offsets when the centre moved to (32,32) so ROSE above stays
+ * the one truth the whole drawing hangs off (absolute points: ROSE + offset).
  */
 const ROSE_PTS: ReadonlyArray<readonly [number, number]> = [
-  [32, 11],
-  [45, 17],
-  [51, 30],
-  [45, 43],
-  [32, 49],
-  [19, 43],
-  [13, 30],
-  [19, 17],
-]
+  [0, -19],
+  [13, -13],
+  [19, 0],
+  [13, 13],
+  [0, 19],
+  [-13, 13],
+  [-19, 0],
+  [-13, -13],
+].map(([dx, dy]): readonly [number, number] => [ROSE.cx + dx, ROSE.cy + dy])
 
 /** Stroke width by point kind: cardinals (even index) bold, intercardinals thin. */
 function roseSpokeW(i: number): number {
@@ -376,13 +402,16 @@ export function fullMarkSvg(
 
 // ── The reduced mark (16/32px — the favicon; also the sidebar row glyph) ────
 
-/** The reduced rose's 4 cardinal points (offset ±12 / ±14 — the sidebar draft). */
+/**
+ * The coarse rose's 4 cardinal points as centre-relative offsets (±14 N/S,
+ * ±12 E/W) — hanging off ROSE like the full tier's table.
+ */
 const ROSE4_PTS: ReadonlyArray<readonly [number, number]> = [
-  [32, 16],
-  [44, 30],
-  [32, 44],
-  [20, 30],
-]
+  [0, -14],
+  [12, 0],
+  [0, 14],
+  [-12, 0],
+].map(([dx, dy]): readonly [number, number] => [ROSE.cx + dx, ROSE.cy + dy])
 
 /**
  * The reduced mark: a deliberately DIFFERENT, coarser drawing — a 4-point
@@ -396,20 +425,14 @@ const ROSE4_PTS: ReadonlyArray<readonly [number, number]> = [
  * The dreaming ring is at a bigger radius as well as amber and dashed, so the
  * bottom channel still reads on a light-background tab strip where the
  * amber/dim contrast is weakest.
+ *
+ * Since 2026-12-02 the favicon is this tier's ONLY consumer — the sidebar rail
+ * moved to the needle design (sidebarMarkSvg), so the old shared-emit knobs
+ * (`w`, `ringOpacity`: the sidebar's size + `active` ring treatment) are gone
+ * with their caller. Favicon box stays 64, quiet ring stays at .55.
  */
-/**
- * The coarse tier's shared emit path — ONE drawing law for the favicon and the
- * sidebar rail (drift between the two surfaces would be invisible until
- * someone compares them side by side). `w` is the intrinsic pixel size (the
- * 64-box scales to fit); `ringOpacity` is the structural ring's dimness — the
- * ONE knob the sidebar's `active` emphasis may turn (see sidebarMarkSvg).
- */
-function emitReducedRose(
-  icon: IconState,
-  opts: { w?: number; ringOpacity?: string } = {},
-): string {
-  const w = opts.w ?? 64
-  const ringOpacity = opts.ringOpacity ?? ".55"
+function emitReducedRose(icon: IconState): string {
+  const { cx, cy } = ROSE
   const accent = accentFor(icon.session)
 
   // Count channel: never drawn as distinct weights at 16px (×1 and ×3 are
@@ -420,26 +443,26 @@ function emitReducedRose(
   // The DREAM ring first (behind the rose): amber, bigger and dashed while
   // dreaming; the quiet ring reuses the structural divider grey, barely on.
   const ring = icon.dreaming
-    ? `<circle cx="32" cy="30" r="19.5" fill="none" stroke="${C.amber}" stroke-width="3.6" stroke-dasharray="5 3" opacity=".95"/>`
-    : `<circle cx="32" cy="30" r="18" fill="none" stroke="${C.divider}" stroke-width="2.6" opacity="${ringOpacity}"/>`
+    ? `<circle cx="${cx}" cy="${cy}" r="19.5" fill="none" stroke="${C.amber}" stroke-width="3.6" stroke-dasharray="5 3" opacity=".95"/>`
+    : `<circle cx="${cx}" cy="${cy}" r="18" fill="none" stroke="${C.divider}" stroke-width="2.6" opacity=".55"/>`
 
   let rose = ""
   for (let i = 0; i < ROSE4_PTS.length; i++) {
     const on = i < litCount
     const [x, y] = ROSE4_PTS[i]!
-    rose += `<line x1="32" y1="30" x2="${x}" y2="${y}" stroke="${on ? accent : C.node}" stroke-width="5"/>`
+    rose += `<line x1="${cx}" y1="${cy}" x2="${x}" y2="${y}" stroke="${on ? accent : C.node}" stroke-width="5"/>`
   }
   for (let i = 0; i < ROSE4_PTS.length; i++) {
     const on = i < litCount
     const [x, y] = ROSE4_PTS[i]!
-    const dx = x - 32
-    const dy = y - 30
-    rose += `<polygon points="${x},${y} ${32 + dx * 0.5 + dy * 0.34},${30 + dy * 0.5 - dx * 0.34} ${32 + dx * 0.5 - dy * 0.34},${30 + dy * 0.5 + dx * 0.34}" fill="${on ? accent : C.node}"/>`
+    const dx = x - cx
+    const dy = y - cy
+    rose += `<polygon points="${x},${y} ${cx + dx * 0.5 + dy * 0.34},${cy + dy * 0.5 - dx * 0.34} ${cx + dx * 0.5 - dy * 0.34},${cy + dy * 0.5 + dx * 0.34}" fill="${on ? accent : C.node}"/>`
   }
-  rose += `<circle cx="32" cy="30" r="2.2" fill="${C.divider}"/>`
+  rose += `<circle cx="${cx}" cy="${cy}" r="2.2" fill="${C.divider}"/>`
 
   return (
-    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="${w}" height="${w}">` +
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">` +
     `<rect x="3" y="3" width="58" height="58" rx="13" fill="${C.panel}" stroke="${C.border}" stroke-width="2"/>` +
     ring +
     rose +
@@ -454,31 +477,87 @@ export function reducedMarkSvg(icon: IconState, opts: { idPrefix?: string } = {}
 }
 
 /**
- * The SIDEBAR row glyph (2026-11-30 — the family's last kanban surface
- * migrated): the coarse tier at its home rail size, plus the dsh sidebar's
- * `active` flag. The subtle choices are documented, not implicit:
+ * The SIDEBAR row glyph (superseded AGAIN 2026-12-02 — the V2 wave): the
+ * operator picked the V2 NEEDLE PAIR from scratch/naming/sidebar-glyph-v2.png
+ * (rendered by sidebar-glyph-v2.html). The drawing below is that ratified
+ * geometry exactly — ring → E-W needle → N-S needle → hollow centre, on the
+ * same 64×64 viewBox, centred at (32,32) — with precisely TWO sanctioned
+ * deltas from the showcase source:
  *
- *  • `size` (default 20 — the retired kanban glyph's box) is honoured as the
- *    SVG's intrinsic width/height; the slot hands 16 (wide rail) / 18
- *    (collapsed). At 20px raster the drawing's load-bearing strokes clear
- *    ~1px (spokes 5/64·20 ≈ 1.56px, dream ring ≈ 1.13px) — the same weights
- *    validated at the favicon's 16px, which renders them thinner still.
+ *  • the base STRUCTURE renders in `currentColor` instead of the harness's
+ *    currentColor-family grey hex: ring + E-W needle tint with the dsh
+ *    sidebar exactly like its sibling line glyphs. Only the genuinely
+ *    channel-bound colours stay hardcoded — the amber dream ring (#d29922)
+ *    and the red intervene needle (#f85149), the family's two sanctioned
+ *    accents. Zero grey hexes remain in this tier.
+ *  • the hollow centre's FILL is `transparent`, not the harness's page-grey
+ *    stand-in (#0d1117): hollow means hollow — the sidebar supplies the tint.
+ *
+ * The two channels land on the needle parts (red always wins):
+ *   TOP    = the N-S needle (#f85149 under intervention, else currentColor)
+ *            + the hollow centre, stroked on the live accent (red / amber /
+ *            currentColor);
+ *   BOTTOM = the ring (#d29922, dashed `7 5`, and deliberately WITHOUT an
+ *            opacity attribute while dreaming — the harness's loud drawing,
+ *            which `active` must never touch).
+ *
+ * The subtle choices are documented, not implicit:
+ *
+ *  • `size` (default 20 — the slot's real rail box) is honoured as the SVG's
+ *    intrinsic width/height; the slot hands 16 (wide rail) / 18 (collapsed).
  *  • `active` (this row's panel is the open one) is a SELECTION signal, not a
- *    board state, so it may only firm the structural ring: quiet-ring opacity
- *    .55 → .8, same divider grey — zero new colours (the palette rule above).
- *    The spoke accents and the dreaming ring are NEVER touched by `active` —
- *    a lit row must keep reading as the amber/red session channel, and the
- *    dream ring's own contrast already dominates when dreaming.
- *  • Static, per the module rule above: no class hooks, no animation — the
- *    sidebar re-renders per shell render, and the family's one animated
- *    surface stays the header mark.
+ *    board state, so it may only firm the structural ring: quiet opacity
+ *    .75 → .95, same currentColor — subtle only. The needle accents and the
+ *    dreaming ring are NEVER touched by `active`: the dream ring is already
+ *    loud, and the red needle is the one colour that must make someone turn
+ *    their head.
+ *  • TRANSPARENT: no panel frame, no fill rect — strokes/shapes only (the
+ *    2026-11-30 paneled drawing painted over the sidebar's tint; V2 was
+ *    ratified without the frame).
+ *  • Static, per the module rule: no class hooks, no animation — the sidebar
+ *    re-renders per shell render, and the family's one animated surface stays
+ *    the header mark.
+ *  • No count channel: the needle pair has no per-session points to light —
+ *    ×1 and ×3 would be pixel-identical AND unreadable at rail size. The
+ *    count still lives in document.title (boardTitle).
  */
 export function sidebarMarkSvg(
   icon: IconState,
   opts: { size?: number; active?: boolean } = {},
 ): string {
   const size = typeof opts.size === "number" && isFinite(opts.size) ? opts.size : 20
-  return emitReducedRose(icon, { w: size, ringOpacity: opts.active ? ".8" : ".55" })
+  const active = opts.active === true
+  const intervene = icon.session === "intervene"
+  // The centre accent: red wins over amber, else the structure colour itself
+  // (currentColor rides the sidebar's tint like the rest of the structure).
+  const accent = intervene ? C.red : icon.dreaming ? C.amber : "currentColor"
+
+  // BOTTOM channel — the ring. Amber + dashed while dreaming (the ratified
+  // treatment, no opacity attribute — already loud); the structure ring is
+  // currentColor, and `active`'s ONE knob turns its opacity .75 → .95.
+  const ring = icon.dreaming
+    ? `<circle cx="32" cy="32" r="22" fill="none" stroke="${C.amber}" stroke-width="3.5" stroke-dasharray="7 5"/>`
+    : `<circle cx="32" cy="32" r="22" fill="none" stroke="currentColor" stroke-width="3.5" opacity="${active ? ".95" : ".75"}"/>`
+
+  // TOP channel, E-W half — the thin needle: structural, ALWAYS currentColor.
+  const ew = `<polygon points="56,32 32,37 8,32 32,27" fill="currentColor" opacity=".8"/>`
+  // TOP channel, N-S half — the long needle: red under intervention, else
+  // structure. (The red branch keeps the harness's verbatim `opacity="1"`.)
+  const ns =
+    `<polygon points="32,8 37,32 32,56 27,32" fill="${intervene ? C.red : "currentColor"}" opacity="${intervene ? "1" : ".95"}"/>`
+
+  // The hollow centre, stroked on the live accent.
+  const centre =
+    `<circle cx="32" cy="32" r="3.5" fill="transparent" stroke="${accent}" stroke-width="2.5"/>`
+
+  return (
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="${size}" height="${size}">` +
+    ring +
+    ew +
+    ns +
+    centre +
+    `</svg>`
+  )
 }
 
 // ── Favicon href + document title ───────────────────────────────────────────
