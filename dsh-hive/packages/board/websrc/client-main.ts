@@ -36,6 +36,12 @@ const CSS_OVERRIDES = `
 .hvb-root .col{flex:1 1 200px;min-width:200px;max-width:360px}
 .hvb-sub{color:rgba(128,128,128,.9);font-size:11.5px;margin:0 0 10px}
 .hvb-controls-note{color:rgba(128,128,128,.75);font-size:11px;margin:0 0 8px}
+/* sidebar slot glyph (the ICON_SVG wrapper span): inline default aligns the
+   svg by text baseline → vertical mis-center in the shell's flex row. The
+   shell row already align-items:center — the wrapper only needs to be a
+   flex box itself and the svg a block child. */
+.hvb-icon{display:inline-flex;align-items:center;justify-content:center;vertical-align:middle;line-height:0}
+.hvb-icon svg{display:block}
 /* head row (slice 3C): the animated full mark, top-left of the title row —
    shell-safe sizing on purpose (the 4400 header's 40px sat on a full-page h1;
    a side-panel row holds 34px without crowding the controls below). The

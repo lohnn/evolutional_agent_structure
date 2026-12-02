@@ -65,7 +65,7 @@ DSH_HIVE_RAW="https://example.test/evolutional_agent_structure" \
 
 archives=(
   hive-dsh-agents-0.0.10.tgz
-  hive-dsh-board-0.1.16.tgz
+  hive-dsh-board-0.1.17.tgz
   hive-dsh-dream-archive-0.0.5.tgz
   hive-dsh-evolution-0.0.13.tgz
   hive-dsh-helm-0.0.6.tgz
