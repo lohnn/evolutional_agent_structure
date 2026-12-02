@@ -329,6 +329,162 @@ if (ins < 0) {
 }
 NODE
 
+# ── HELM harbor auto-migration (operator-ratified 2026-12-02) ────────────────
+# Brings a kit machine's workspace + entrypoint up to the HELM harbor layout
+# (helm-rebrand-design §5.4/§5.5) BEFORE the new cohort boots. All blocks
+# idempotent, and each failure path warns instead of aborting the update run.
+
+# The script itself carries no workspace-root notion; derive it the way the
+# dsh-hive-web service convention pins it (WORKSPACE=/workspace — the same
+# root the container entrypoint hardcodes). An env override is honored, so a
+# deployment with an exotic root can steer it and the smoke test can point
+# this at fixtures.
+WORKSPACE="${WORKSPACE:-/workspace}"
+
+# Block 1 — state root move .opencode → .helm. Idempotent: symlink present or
+# .helm exists ⇒ skip. Ballast copy kept at .opencode.pre-helm-backup.
+if [ -d "$WORKSPACE/.opencode" ] && [ ! -d "$WORKSPACE/.helm" ] && [ ! -L "$WORKSPACE/.opencode" ]; then
+  cp -a "$WORKSPACE/.opencode" "$WORKSPACE/.opencode.pre-helm-backup"
+  mv "$WORKSPACE/.opencode" "$WORKSPACE/.helm"
+  ln -s .helm "$WORKSPACE/.opencode"
+  log "helmsman migrate: state root moved to .helm (compat symlink in place; ballast at .opencode.pre-helm-backup)"
+elif [ -L "$WORKSPACE/.opencode" ] || [ -d "$WORKSPACE/.helm" ]; then
+  log "helmsman migrate: state root already on .helm — skipping"
+fi
+
+# Block 2 — svcwatch preservation + entrypoint remediation (warn-not-die: a
+# failure here must never abort the update run). The repo's src/svcwatch/
+# retired with the DSH-only move; a deployment still resolving its supervisor
+# from that path boots with NO supervision. Path overrides (preserved copy,
+# toolbox dir, entrypoint file) exist so tests can aim at fixtures instead of
+# the real volumes.
+node - "$WORKSPACE" \
+  "${SVCWATCH_PRESERVED_DIR:-/workspace/scratch/naming/svcwatch-preserved}" \
+  "${SVCWATCH_TOOLBOX_DIR:-/opt/toolbox/svcwatch}" \
+  "${DSH_ENTRYPOINT_SH:-/entrypoint.sh}" <<'NODE'
+const fs = require("node:fs")
+const path = require("node:path")
+const workspace = process.argv[2]
+const preservedDir = process.argv[3]
+const toolboxDir = process.argv[4]
+const entrypoint = process.argv[5]
+const toolboxTool = `${toolboxDir}/svcwatch.py`
+const repoTool = `${workspace}/projects/evolutional_agent_structure/src/svcwatch/svcwatch.py`
+
+// Materialize svcwatch on the toolbox volume when BOTH the (retired) repo
+// copy and the toolbox copy are missing; source of truth is the preserved
+// snapshot. install -m 0755 semantics: every copied file stays executable.
+if (!fs.existsSync(repoTool) && !fs.existsSync(toolboxTool)) {
+  if (fs.existsSync(`${preservedDir}/svcwatch.py`)) {
+    const copy = (src, dst) => {
+      if (fs.statSync(src).isDirectory()) {
+        fs.mkdirSync(dst, { recursive: true })
+        for (const entry of fs.readdirSync(src)) copy(path.join(src, entry), path.join(dst, entry))
+      } else {
+        fs.mkdirSync(path.dirname(dst), { recursive: true })
+        fs.copyFileSync(src, dst)
+        fs.chmodSync(dst, 0o755)
+      }
+    }
+    try {
+      copy(preservedDir, toolboxDir)
+      console.log(`[dsh-hive-update] migrate: svcwatch materialized on the toolbox volume (${toolboxDir})`)
+    } catch (e) {
+      console.warn(`[dsh-hive-update] WARN migrate: svcwatch materialization failed: ${e && e.message}`)
+    }
+  } else {
+    console.warn(`[dsh-hive-update] WARN migrate: no svcwatch source (repo copy deleted, ${toolboxDir} missing, preserved copy missing) — skipping materialization`)
+  }
+}
+
+// Entrypoint remediation: rewrite the services-dir hardcode and the deleted
+// repo svcwatch path. The guard AND the assignment are both rewritten (the
+// guard is the one that silently fails first — HARBOR-MOVE-UPGRADE.md §2.1).
+// Temp + atomic mv preserves the exec bit; a path the match cannot consume
+// (or an already-remediated entrypoint) is a no-op.
+try {
+  if (!fs.existsSync(entrypoint) || !fs.statSync(entrypoint).isFile()) process.exit(0)
+  const mode = fs.statSync(entrypoint).mode & 0o777
+  let fixed = 0
+  const out = fs
+    .readFileSync(entrypoint, "utf8")
+    .split("\n")
+    .map((line) => {
+      if (/SVCDIR="[^"]*\.opencode\/services"/.test(line)) {
+        line = line.replace(/\.opencode\/services/g, ".helm/services")
+        fixed++
+      }
+      if (/src\/svcwatch\/svcwatch\.py/.test(line)) {
+        line = line.replace(/[\w$.{:}\-\/]*src\/svcwatch\/svcwatch\.py/g, `${toolboxDir}/svcwatch.py`)
+        fixed++
+      }
+      return line
+    })
+    .join("\n")
+  if (fixed > 0) {
+    const tmp = `${entrypoint}.helm-migrate.tmp`
+    fs.writeFileSync(tmp, out)
+    try { fs.chmodSync(tmp, mode) } catch {}
+    fs.renameSync(tmp, entrypoint)
+    console.log(`[dsh-hive-update] migrate: entrypoint remediated — ${fixed} line(s) rewritten (services dir / svcwatch path)`)
+  }
+} catch (e) {
+  console.warn(`[dsh-hive-update] WARN migrate: entrypoint remediation skipped: ${e && e.message}`)
+}
+NODE
+
+# Block 3 — picker bundle row (mirrors the headless→web bundle repair above):
+# add @hive/dsh-agents to the profile's dsh.profile.bundles, after
+# @deepseek-ai/dsh-web-app when that anchor exists. Ships the Helmsman / Bosun
+# / Hands picker rows at the next compose.
+node - "$PKG" <<'NODE'
+const fs = require("node:fs")
+const path = process.argv[2]
+if (!fs.existsSync(path)) process.exit(0)
+const pkg = JSON.parse(fs.readFileSync(path, "utf8"))
+const profile = pkg.dsh?.profile
+if (!profile || !Array.isArray(profile.bundles)) {
+  console.log("[dsh-hive-update] migrate: profile carries no dsh.profile.bundles array — picker row skipped")
+} else if (!profile.bundles.includes("@hive/dsh-agents")) {
+  const anchor = profile.bundles.indexOf("@deepseek-ai/dsh-web-app")
+  if (anchor >= 0) profile.bundles.splice(anchor + 1, 0, "@hive/dsh-agents")
+  else profile.bundles.push("@hive/dsh-agents")
+  fs.writeFileSync(path, `${JSON.stringify(pkg, null, 2)}\n`)
+  console.log("[dsh-hive-update] migrate: added the @hive/dsh-agents picker bundle row (Helmsman/Bosun/Hands)")
+}
+NODE
+
+# Block 4 — agents loader row: the kit's patch rows gained the `hive-agents`
+# load row (@hive/dsh-agents); profiles scaffolded pre-HELM leave the picker
+# role presets' package pending forever. Idempotent; same insert-region
+# discipline as the board/helm repairs (insert at END OF THE INSERT REGION,
+# never at EOF).
+node - "$PROFILE/cordis.patch.yml" <<'NODE'
+const fs = require("node:fs")
+const path = process.argv[2]
+if (!fs.existsSync(path)) process.exit(0)
+const text = fs.readFileSync(path, "utf8")
+if (text.includes("@hive/dsh-agents")) process.exit(0)
+const lines = text.replace(/\s*$/, "").split("\n")
+const ins = lines.indexOf("- insert:")
+if (ins < 0) {
+  const row = "    - id: hive-agents\n      name: '@hive/dsh-agents'\n"
+  fs.writeFileSync(path, `${text.replace(/\s*$/, "\n")}\n- insert:\n${row}`)
+  console.log("[dsh-hive-update] patch: appended hive-agents insert block (agent-role presets)")
+} else {
+  let end = ins + 1
+  let sawRow = false
+  for (let i = ins + 1; i < lines.length; i++) {
+    if (/^ {4}- id:/.test(lines[i])) { sawRow = true; continue }
+    if (sawRow && (lines[i].startsWith("- ") || lines[i].startsWith("#"))) { end = i; break }
+  }
+  if (!sawRow) end = lines.length
+  lines.splice(end, 0, "    - id: hive-agents", "      name: '@hive/dsh-agents'")
+  fs.writeFileSync(path, lines.join("\n") + "\n")
+  console.log("[dsh-hive-update] patch: inserted the hive-agents load row (agent-role presets)")
+}
+NODE
+
 # ── install / update: tarball-first, git fallback ───────────────────────────
 # TARBALL mode (default): the kit ships PREBUILT cohort tarballs (packed at
 # release time — dist/ included). The updater copies them beside the
