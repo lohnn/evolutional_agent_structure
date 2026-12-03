@@ -1,4 +1,4 @@
-# HIVE Board → DSH web tab — pinned contract (WI-062 slice 1)
+# HELM Chart → DSH web tab — pinned contract (WI-062 slice 1)
 
 Re-verified against the **live** dsh **0.1.6-alpha.2** web boot on 2026-09-18 (not carried
 over from the 0.1.5-rc.2-era dream contract). Every load-bearing claim names its evidence.
@@ -165,7 +165,7 @@ Two build facts pinned here because they were DISCOVERED, not assumed:
   the icon (props `{size}` → svg per the twin's `PanelIcon`).
 - ⇒ Board (user decision 2, berget-usage standalone pattern) registers BOTH:
   - `slots.register({ name: 'main', key: 'hive-board' }, BoardPanel)`
-  - `slots.register({ name: 'sidebar.panellist', id: 'hive-board', order: 110, label: 'HIVE Board' }, (props) => <HiveBoardIcon props>)`
+  - `slots.register({ name: 'sidebar.panellist', id: 'hive-board', order: 110, label: 'HELM Chart' }, (props) => <HiveBoardIcon props>)`
     (order: highest seen today is 100/provider-usage — sort is `order ?? 0`.)
 - Child tabs (slice 3 depth views, the provider-usage pattern): declared **in the same `main`
   registration** — `children: { ['hive-board.view']: { kind: 'list', scope: 'root' } }` —
@@ -230,14 +230,16 @@ Two build facts pinned here because they were DISCOVERED, not assumed:
     fixed positioning escapes transformed panel ancestors; dead `Open ↗` links route into the
     drawer instead of soft-navigating the shell away).
   - Slice 3C — the panel-head mark: `stampPanelMark()` in the same `icon-driver.ts` stamps the
-    ported FULL mark (`fullMarkSvg`, `idPrefix:"hvbp"`, `animate:true`, 34 px shell-size) into
+    rose FULL mark (`fullMarkSvg`, `idPrefix:"hvbp"` (retained knob), `animate:true`, 34 px shell-size) into
     `.hvb-head-row > #hvb-panel-mark` at the panel's top-left — OUTSIDE the morph root, stamped
     on the engine's 15 s tick AND the driver's 30 s tick, state-keyed so innerHTML is only
     rewritten on state CHANGE (no churn, no animation restarts). Same `deriveBoardIcon` mapping
     as the favicon — mark, favicon and board truth can never disagree. Zero host-route changes;
-    zero new head surfaces (the mark lives in the panel DOM; the breathe keyframes + reduced-motion
-    gate are the already-ported `mark-breathe` CSS). Emitted guard asserts the holder, the
-    `class="lit"` hook, the keyframes, and the id namespace.
+    zero new head surfaces (the mark lives in the panel DOM). MARK FAMILY RE-AUTHORED
+    2026-11-30 (operator-ratified compass rose, candB): lit spokes+tips breathe via the
+    `mark-breathe` keyframes and the dreaming ring spins via `mark-spin` (20 s), both gated by
+    the reduced-motion block in render.ts's CSS. Emitted guard asserts the holder, the
+    `class="hot"` / `class="dream"` hooks, the keyframes, and the retained id prefix.
   - Slice 3D — the derivation's ground truth is LIVE AGENTS, not lane counts. The index payload
     GROWS `activity: { runningAgents, sampledAt, feedAvailable }` (no other field changed; the
     item route is untouched). Mapping: `runningAgents > 0 ⇒ active (breathe), else quiet` — the
@@ -274,7 +276,7 @@ Two build facts pinned here because they were DISCOVERED, not assumed:
 
     DISCRIMINATION — one authoritative signal joins the registry:
     `hiveRunningAgents` = running rows whose `id: SessionId` is a member of HIVE's own
-    live-session ledger `<workspace>/.opencode/agents/hive-sessions.json` (the SAME registry the
+    live-session ledger `<workspace>/.helm/agents/hive-sessions.json` (the SAME registry the
     awaken/bind tools stamp — membership is authoritative; every id-keyed member map in the
     document is unioned, `coordinators` today, future sections honored without code change).
     Candidate B (dispatch-label prefixes on registry rows) was EVALUATED and DROPPED: the public
@@ -289,8 +291,8 @@ Two build facts pinned here because they were DISCOVERED, not assumed:
     (ledger unreadable/absent) is VISIBLE: `ledgerAvailable:false` and nobody is called HIVE.
     COLOR MECHANICS (authored, ported bytes locked): the muted tier re-accents the SAME ported
     SVG by swapping the amber accent hex for `#866d3c` (string replace in the driver — neither
-    `icon.ts` nor `render.ts` bytes change; the am hex only paints the active accent and a
-    dreaming stratum, and dreaming is structurally false under dsh). Reduced-motion gating
+    `icon.ts` nor `render.ts` bytes change; the am hex only paints the active accent and the
+    dreaming ring, and dreaming is structurally false under dsh). Reduced-motion gating
     carries over (port CSS). The as-of tooltip NAMES the tier: "N HIVE agents running" /
     "N other agents running · no HIVE session active" / "quiet — nothing running", each with
     the sampled stamp. Host-side tier tests: hive-only, ambient-only (1 HIVE + 2 others), blind
@@ -431,7 +433,7 @@ first visibility. Communicate the early visibility honestly to the user.
 
 Slice 5 (retire the standalone 4400 hive-board viewer + its svcwatch TOML) is **CANCELLED**
 by direct user decision. Two read-only surfaces now coexist deliberately over the ONE locked
-write path (the board store under `/workspace/.opencode/board`): the standalone 4400 viewer
+write path (the board store under `/workspace/.helm/board`): the standalone 4400 viewer
 and the dsh-web tab. The 4400 viewer **remains** for as long as the user works through OLD
 ACTIVE WORK ITEMS in the OLD HARNESS. Revisit trigger: a direct future user decision only —
 never an inference from "the tab exists". The capability method file's operating-protocol line

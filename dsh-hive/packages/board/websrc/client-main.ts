@@ -16,7 +16,8 @@
 import { CSS } from "./render.js"
 import { attachEngine } from "./tab-engine.js"
 import { DRAWER_CSS } from "./item-drawer.js"
-import { startFaviconDriver } from "./icon-driver.js"
+import { startFaviconDriver, derivedIcon } from "./icon-driver.js"
+import { sidebarMarkSvg } from "./icon.js"
 import { HIVE_STATE_CSS, makeHiveStateDock } from "./hive-state.js"
 
 /**
@@ -35,6 +36,12 @@ const CSS_OVERRIDES = `
 .hvb-root .col{flex:1 1 200px;min-width:200px;max-width:360px}
 .hvb-sub{color:rgba(128,128,128,.9);font-size:11.5px;margin:0 0 10px}
 .hvb-controls-note{color:rgba(128,128,128,.75);font-size:11px;margin:0 0 8px}
+/* sidebar slot glyph (the ICON_SVG wrapper span): inline default aligns the
+   svg by text baseline → vertical mis-center in the shell's flex row. The
+   shell row already align-items:center — the wrapper only needs to be a
+   flex box itself and the svg a block child. */
+.hvb-icon{display:inline-flex;align-items:center;justify-content:center;vertical-align:middle;line-height:0}
+.hvb-icon svg{display:block}
 /* head row (slice 3C): the animated full mark, top-left of the title row —
    shell-safe sizing on purpose (the 4400 header's 40px sat on a full-page h1;
    a side-panel row holds 34px without crowding the controls below). The
@@ -67,19 +74,25 @@ const SHELL_MARKUP =
   `<div id="board-controls-host"></div>` +
   `<main id="board-root">${LOADING_HTML}</main>`
 
-/** Sidebar glyph (kept from the slice-2 client): a small kanban mark. */
-function iconSvg(size: number): string {
-  const s = typeof size === "number" && isFinite(size) ? size : 20
-  return (
-    `<svg width="${s}" height="${s}" viewBox="0 0 24 24" aria-hidden="true" style="display:block">` +
-    `<rect x="3" y="4" width="5" height="9" rx="1" fill="currentColor" opacity="0.55"/>` +
-    `<rect x="3" y="15" width="5" height="5" rx="1" fill="currentColor" opacity="0.35"/>` +
-    `<rect x="10" y="4" width="5" height="13" rx="1" fill="currentColor" opacity="0.8"/>` +
-    `<rect x="10" y="19" width="5" height="1" rx="0.5" fill="currentColor" opacity="0.35"/>` +
-    `<rect x="17" y="4" width="5" height="5" rx="1" fill="currentColor" opacity="0.8"/>` +
-    `<rect x="17" y="11" width="5" height="9" rx="1" fill="currentColor" opacity="0.55"/>` +
-    `</svg>`
-  )
+/**
+ * Sidebar glyph adapter (2026-11-30, trace `sidebar-icon-trace.md`): the
+ * retired slice-2 kanban mark's `iconSvg()` is DELETED with this migration —
+ * the function is gone, not kept as dead code (the retirement note lives in
+ * scratch/naming/sidebar-glyph-log.md, not in the bundle). The wrapper now
+ * hands the slot's props straight through; the sidebar slot
+ * (`sidebar.panel.icon` → `renderSlot('sidebar.panellist', { size, active })`,
+ * see trace hops 3–4) supplies `{ size: 16 | 18, active }`, and the channel
+ * state rides `derivedIcon()` — the SAME derivation the favicon + panel-head
+ * mark poll — so mark, favicon and rail glyph can never disagree. The retired
+ * export's shape was `(size: number) => string`; the shape is now
+ * `(props?: { size?: number; active?: boolean }) => string` (the single
+ * wrapper call site was updated in step).
+ */
+function renderSidebarIcon(props?: { size?: number; active?: boolean }): string {
+  return sidebarMarkSvg(derivedIcon(), {
+    size: typeof props?.size === "number" && isFinite(props.size) ? props.size : 20,
+    active: props?.active === true,
+  })
 }
 
 /**
@@ -94,7 +107,7 @@ function iconSvg(size: number): string {
   CSS,
   CSS_OVERRIDES: CSS_OVERRIDES + DRAWER_CSS + HIVE_STATE_CSS,
   SHELL_MARKUP,
-  ICON_SVG: iconSvg,
+  ICON_SVG: renderSidebarIcon,
   attachEngine,
   startFaviconDriver,
   // (WI-083 the HIVE-state dock component factory — the wrapper registers it

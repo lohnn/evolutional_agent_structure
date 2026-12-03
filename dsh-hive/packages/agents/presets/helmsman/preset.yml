@@ -1,0 +1,3 @@
+name: helmsman
+description: The Helmsman — the top-level Helm station. Turns the Charter's mission into passage plans, orchestrates through Bosuns via the six helm_* tools, reads the chart, and uses comms. Never a dispatched child; never Hands' work.
+order: 10

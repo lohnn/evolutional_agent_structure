@@ -108,10 +108,14 @@ const wrapper = `;window.__ModuleLoader__.load({
         });
         slots.inject('sidebar.panellist', () => {
           slots.register(
-            { name: 'sidebar.panellist', id: 'hive-board', order: 110, label: 'HIVE Board' },
+            { name: 'sidebar.panellist', id: 'hive-board', order: 110, label: 'HELM Chart' },
+            // The slot props ({id, size: 16|18, active}) pass through WHOLE:
+            // the rose adapter reads size + active (E.ICON_SVG in
+            // websrc/client-main.ts). The retired kanban glyph's number-only
+            // call (size ?? 20) died with the 2026-11-30 rose migration.
             (props) => React.createElement('span', {
               className: 'hvb-icon',
-              dangerouslySetInnerHTML: { __html: E.ICON_SVG(props && typeof props.size === 'number' ? props.size : 20) },
+              dangerouslySetInnerHTML: { __html: E.ICON_SVG(props) },
             }),
           );
         });

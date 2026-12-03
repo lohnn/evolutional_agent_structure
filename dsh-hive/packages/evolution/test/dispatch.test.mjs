@@ -31,6 +31,7 @@ import {
   composeDispatchLabel,
   resolveCapabilityMaterial,
   renderAgentCordisYml,
+  CAPABILITY_CHILD_PRESET,
   CAPABILITY_STANDING,
   DREAMCATCHER_DISPATCH_PERSONA,
   DREAMCATCHER_READ_ONLY_TOOL_FILTER,
@@ -41,6 +42,23 @@ import {
 
 const AGENTS_PKG = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../agents")
 const EVOLUTION_PKG = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
+
+// ── Web-gap fix (2026-11-28): capability children compose `standard` ─────────
+
+test("web-gap fix: every capability start spec pins agentPreset — none inherit the caller's composition", () => {
+  // Capability-dispatch children inherited the PARENT's composed preset when
+  // the start spec omitted agentPreset (dsh-subagent childSessionMeta), which
+  // minted a helmsman-composed research child from a helmsman-composed parent
+  // (web-gap-triage.md). Source-scan guard, w090-style: BOTH startActivation
+  // sites must carry the explicit preset, and the constant stays "standard".
+  const src = fs.readFileSync(path.join(EVOLUTION_PKG, "src", "index.ts"), "utf8")
+  const pinned = src.match(/agentPreset: CAPABILITY_CHILD_PRESET/g) ?? []
+  assert.equal(pinned.length, 2, `both dispatch start sites (one-shot + resident) must pin agentPreset (found ${pinned.length})`)
+  const starts = src.match(/startActivation\(/g) ?? []
+  assert.equal(starts.length, pinned.length, `no startActivation site may omit agentPreset (${starts.length} starts vs ${pinned.length} pins)`)
+  assert.equal(CAPABILITY_CHILD_PRESET, "standard", "the capability child preset is `standard` — never a role, never inherit")
+  assert.ok(!src.includes("agentPreset: undefined"), "an undefined preset is inheritance — never ship it")
+})
 
 const IDENTITY_LINE = (capability) =>
   `You are the \`${capability}\` HIVE capability, dispatched as a resident continuable child of the coordinator.`
@@ -147,7 +165,7 @@ test("no child persona carries the capability roster (dsh injects it process-wid
 // a copy of it.
 function makeMaterialWorkspace() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "t5-material-"))
-  const caps = path.join(root, ".opencode/agents/capabilities")
+  const caps = path.join(root, ".helm/agents/capabilities")
   fs.mkdirSync(path.join(caps, "gamma"), { recursive: true })
   fs.writeFileSync(
     path.join(caps, "gamma", "agent.cordis.yml"),

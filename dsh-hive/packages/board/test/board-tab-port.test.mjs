@@ -1,111 +1,23 @@
-// WI-062 slice 3 — I-139 doctrine for the board tab: the ported browser modules
-// are COPIES of src/board-viewer/web|data, verified here by DRIFT TESTS against
-// the upstream tree (byte-identity after normalizing ONLY the documented
-// deltas), plus the A7/I-192 emitted-bundle guard (buffer-level, not source) —
-// server-only code must never reach client.js bytes.
+// WI-062 slice 3 — the emitted-bundle guard for the board tab (A7/I-192):
+// buffer-level assertions against client.js — server-only code must never reach
+// the browser bundle, and the tab's client-side surface markers must ship.
 //
-// The upstream tree is the sibling repo checkout at
-// /workspace/projects/evolutional_agent_structure/src/board-viewer — per the
-// I-139 pattern the test SKIPS QUIETLY when that tree is absent (kit Way A
-// prepares inside the package dir with no siblings); when it exists, drift is
-// a hard failure.
-import { readFileSync, existsSync } from "node:fs"
+// DRIFT-TEST RETIREMENT (2026-11-30): this file previously carried three
+// "port drift" tests that byte-compared websrc/{morph,filter,icon,render,…}.ts
+// against the upstream opencode tree at src/board-viewer. That tree was DELETED
+// 2026-11-27 (the opencode retirement), so the comparisons had been skipping
+// quietly forever after — permanent skips are not verification. The provenance
+// contract those tests enforced is void; websrc/icon.ts + the .hb-mark CSS in
+// render.ts were consciously re-authored 2026-11-30 (the operator-ratified
+// compass-rose mark family) under the preserved public API. The upstream-drift
+// tests are retired, not re-pointed: there is no upstream any more. The
+// emitted-bundle guards below remain live and load-bearing.
+import { readFileSync } from "node:fs"
 import path from "node:path"
 import assert from "node:assert/strict"
 import test from "node:test"
 
 const PKG = path.dirname(new URL(import.meta.url).pathname.replace("/test", ""))
-const UPSTREAM = "/workspace/projects/evolutional_agent_structure/src/board-viewer"
-const upstreamAvailable = existsSync(path.join(UPSTREAM, "web", "render.ts"))
-
-/**
- * Strip the provenance banner (only if present — upstream files carry their
- * own module docs that must STAY in the comparison) and all module-connective
- * lines (`import … from "…"` / `export … from "…"`) — the documented delta
- * classes. Everything else must be byte-identical.
- */
-function normalized(source) {
-  let text = source
-  if (text.includes("WEB PORT PROVENANCE")) text = text.slice(text.indexOf("*/") + 2)
-  return text
-    .replace(/^\s+/, "")
-    .replace(/import[\s\S]*?from\s*"[^"]*"\n?/g, "")
-    .replace(/export[ \t]*\{[^}]*\}[ \t]*from\s*"[^"]*"\n?/g, "")
-}
-
-test("port drift: verbatim copies match upstream (morph, filter, icon, data/*)", (t) => {
-  if (!upstreamAvailable) { t.skip("upstream sibling absent — kit Way A; drift test skips quietly"); return }
-  const pairs = [
-    ["web/morph.ts", "websrc/morph.ts"],
-    ["web/filter.ts", "websrc/filter.ts"],
-    ["web/icon.ts", "websrc/icon.ts"],
-    ["data/thresholds.ts", "websrc/data/thresholds.ts"],
-    ["data/placeholder-title.ts", "websrc/data/placeholder-title.ts"],
-    ["data/todo-types.ts", "websrc/data/todo-types.ts"],
-    ["data/lineage.ts", "websrc/data/lineage.ts"],
-    ["data/recency.ts", "websrc/data/recency.ts"],
-    ["data/board.ts", "websrc/data/board.ts"],
-  ]
-  for (const [up, local] of pairs) {
-    const a = normalized(readFileSync(path.join(UPSTREAM, up), "utf8"))
-    const b = normalized(readFileSync(path.join(PKG, local), "utf8"))
-    assert.equal(b, a, `drift between ${up} and ${local}`)
-  }
-})
-
-test("port drift: data/workitems.ts keeps the sortForColumn policy byte-true", (t) => {
-  if (!upstreamAvailable) { t.skip("upstream sibling absent"); return }
-  const region = (src) => {
-    const start = src.indexOf("const PRIORITY_ORDER")
-    const end = src.indexOf("\n}", src.indexOf("export function sortForColumn")) + 3
-    assert.ok(start > 0 && end > start, "sortForColumn region found")
-    return src
-      .slice(start, end)
-      .replace(/\/\*[\s\S]*?\*\//g, "") // doc comments may be condensed; CODE may not drift
-      .split("\n")
-      .filter((l) => !l.trimStart().startsWith("//"))
-      .join("\n")
-  }
-  const up = region(readFileSync(path.join(UPSTREAM, "data/workitems.ts"), "utf8"))
-  const local = region(readFileSync(path.join(PKG, "websrc/data/workitems.ts"), "utf8"))
-  assert.equal(local, up, "sortForColumn policy code drifted from upstream")
-})
-
-test("port drift: render.ts differs ONLY by the documented deltas", (t) => {
-  if (!upstreamAvailable) { t.skip("upstream sibling absent"); return }
-  const up = normalized(readFileSync(path.join(UPSTREAM, "web/render.ts"), "utf8"))
-  let local = normalized(readFileSync(path.join(PKG, "websrc/render.ts"), "utf8"))
-  // documented delta 1: re-export keyword additions (visual API for the tab host)
-  const exportKeywords = ["export function buildBadge", "export interface CardCtx", "export function kanbanSection", "export const CSS = `", "export function boardControlsHtml"]
-  // documented delta 2: the Notice type is inlined (notices.ts excluded)
-  const noticeBlockStart = local.indexOf("// notices.ts is EXCLUDED from the port")
-  const noticeType = "type Notice = { at: string; text: string }"
-  const noticeBlockEnd = local.indexOf(noticeType)
-  assert.ok(noticeBlockStart > 0 && noticeBlockEnd > noticeBlockStart, "Notice inlining present")
-  const noticeAfter = noticeBlockEnd + noticeType.length // cut PAST the inlined type too
-  // documented delta 3: the appended TAB ADDITION section + its meta line
-  const tabStart = local.indexOf("── TAB ADDITION (WI-062 slice 3)")
-  assert.ok(tabStart > noticeAfter, "renderBoardSection appended")
-  // excision sutures and the removed import block leave blank-line runs that
-  // upstream (whose import block was stripped clean) does not have; blank-line
-  // runs carry no semantics in TS, so collapse them on BOTH sides — only then
-  // must the bytes match.
-  const withoutBlankRuns = (s) => s.replace(/\n\s*\n/g, "\n")
-  const localBodyFull = (local.slice(0, noticeBlockStart) + local.slice(noticeAfter))
-    .replace(/export function buildBadge/g, "function buildBadge")
-    .replace(/export interface CardCtx/g, "interface CardCtx")
-    .replace(/export function kanbanSection/g, "function kanbanSection")
-    .replace(/export const CSS = `/g, "const CSS = `")
-    .replace(/export function boardControlsHtml/g, "function boardControlsHtml")
-    // inline import-type redirect carries only a path change
-    .replaceAll(`import("../src/lib/board-transitions.js").ReattachDecision`, `import("../../lib/board-transitions").ReattachDecision`)
-  const bannerIdx = localBodyFull.indexOf("/**\n * ── TAB ADDITION")
-  assert.ok(bannerIdx > 0, "TAB ADDITION banner present in body")
-  const localBody = withoutBlankRuns(localBodyFull.slice(0, bannerIdx))
-  const upBody = withoutBlankRuns(up)
-  assert.equal(localBody, upBody, "drift beyond the documented export/Notice/inline-type deltas")
-  void exportKeywords
-})
 
 // ── A7 / I-192: the EMITTED bundle guard (bytes, not source) ──────────────────
 
@@ -149,9 +61,11 @@ test("emitted client.js: carries the slice-3 + 3b surface markers", () => {
   // internal fn names minify away; CSS keyframe names, class hooks and id
   // prefixes survive the minifier by being string literals)
   assert.ok(CLIENT.includes("hvb-panel-mark"), "panel mark holder present in shell + driver lookup")
-  assert.ok(CLIENT.includes('class="lit"'), "mark breathe hooks emitted when animate:true")
-  assert.ok(CLIENT.includes("mark-breathe"), "ported breathe keyframes ship in the style tag")
-  assert.ok(CLIENT.includes('idPrefix:"hvbp"'), "panel mark clip ids namespaced away from other marks")
+  assert.ok(CLIENT.includes('class="hot"'), "rose breathe hooks emitted when animate:true (2026-11-30 rose family)")
+  assert.ok(CLIENT.includes('class="dream"'), "dreaming ring rotation hook emitted when animate:true")
+  assert.ok(CLIENT.includes("mark-breathe"), "breathe keyframes ship in the style tag")
+  assert.ok(CLIENT.includes("mark-spin"), "20s ring-rotation keyframes ship in the style tag")
+  assert.ok(CLIENT.includes('idPrefix:"hvbp"'), "panel mark id prefix preserved (caller shape)")
   // slice 3D — the live-activity feed (property names survive minification).
   // NOTE: the per-agent `status === "running"` discriminator lives in the HOST
   // (src/index.ts activityFor) — asserted there by the tab tests; the CLIENT
