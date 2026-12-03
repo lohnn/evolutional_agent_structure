@@ -23,6 +23,7 @@ const PKG_PATHS = {
   "@hive/dsh-board": "dsh-hive/packages/board",
   "@hive/dsh-dream-archive": "dsh-hive/packages/dream-archive",
   "@hive/dsh-evolution": "dsh-hive/packages/evolution",
+  "@hive/dsh-helm": "dsh-hive/packages/helm",
   "@hive/dsh-hivemind": "dsh-hive/packages/hivemind",
   "@hive/dsh-painpoints": "dsh-hive/packages/painpoints",
   "@hive/dsh-tools": "dsh-hive/packages/tools",
