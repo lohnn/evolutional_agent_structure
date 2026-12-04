@@ -285,11 +285,11 @@ test("hivemind partition == the 4 mailbox tools, ⊆ census, disjoint from dorma
 
 // ── P2 dual-name alias cycle legs ─────────────────────────────────────────────
 
-test("p2: the helm alias census (HELM_TOOL_ALIASES) == the mechanical rule over all 40 names (30 global + 10 summoned)", () => {
+test("p2: the helm alias census (HELM_TOOL_ALIASES) == the mechanical rule over all 46 names (36 global + 10 summoned)", () => {
   const map = collectHelmAliasMap()
   const global = collectGlobalHiveTools()
   const summoned = new Set(collectLifecycleSummons())
-  assert.equal(map.size, 40, `census 40 pairs, got ${map.size}: ${[...map.keys()].join(", ")}`)
+  assert.equal(map.size, 46, `census 46 pairs, got ${map.size}: ${[...map.keys()].join(", ")}`)
   const keys = new Set(map.keys())
   const missing = [...global].concat([...summoned]).filter((n) => !keys.has(n))
   const phantom = [...keys].filter((n) => !global.has(n) && !summoned.has(n))
@@ -320,10 +320,14 @@ test("p2: per-package alias tables == the 26 global pairs they register (parked 
   // census map inside registerLifecycleTool (never global, never denied).
   const summonedInTables = [...tables.keys()].filter((n) => summoned.has(n))
   assert.deepEqual(summonedInTables, [], "summoned pairs must not appear in package alias tables")
-  // The tables must cover exactly the global pairs they own (total 26 of the
-  // 30 global registrations — evolution's own 4 live in the census map).
+  // The tables must cover exactly the global pairs they own (26 of the 36
+  // global registrations — evolution's own 10 live in the census map).
   const tableKeys = new Set(tables.keys())
-  const expectedKeys = [...global].filter((n) => !(["hive_dispatch", "hive_send", "hive_children", "hive_doctrine"].includes(n)))
+  const expectedKeys = [...global].filter((n) => !([
+    "hive_dispatch", "hive_send", "hive_children", "hive_doctrine",
+    "hive_hat_list", "hive_hat_read", "hive_hat_write", "hive_hat_don",
+    "hive_crew_archive", "hive_crew_restore",
+  ].includes(n)))
   const missing = expectedKeys.filter((n) => !tableKeys.has(n))
   const phantom = [...tableKeys].filter((n) => !global.has(n))
   assert.deepEqual({ missing, phantom }, { missing: [], phantom: [] },

@@ -880,6 +880,132 @@ check("dissolve.roster-single", postDissolve.length === 2 && postDissolve.every(
   }
 }
 
+// ── WI-122 — hats + child lifecycle at the REAL tool seam ───────────────────
+// Boots the real @hive/dsh-hivemind service (the wearer-notification mailbox)
+// and drives the hat/crew tools through the real tool registry with synthetic
+// caller agents. The two spec acceptance scenes:
+//   - two bosuns wear one hat; the closer's write NOTIFYs the wearer and the
+//     wearer's stale-base handover write is refused until re-read + merge;
+//   - a hat authored mid-flight is discoverable by an already-running bosun
+//     via the self-serve list, with no respawn.
+{
+  const HivemindMod = require("@hive/dsh-hivemind")
+  const Hivemind = HivemindMod.default ?? HivemindMod.Hivemind
+  ctx.plugin(Hivemind, { directory: synth })
+  await new Promise((r) => setTimeout(r, 50))
+
+  const exec = { signal: AbortSignal.timeout(2000) }
+  const childAgent = (mail, session) => ({ id: mail, session: { id: session } })
+  const bosunA = childAgent("mail-A", "child-A-session")
+  const bosunB = childAgent("mail-B", "child-B-session")
+  const call = async (name, agent, args = {}) => {
+    const tool = ctx.tools.get(name)
+    assert.ok(tool, `${name} must be registered`)
+    return tool.execute(args, { ...exec, agent })
+  }
+
+  // Empty wardrobe first.
+  const emptyList = await call("hive_hat_list", bosunA)
+  check("wi122.wardrobe-empty", /wardrobe is empty/.test(String(emptyList)), "hive_hat_list on an empty wardrobe is a composition hint, not an error")
+
+  // Bosun A authors the jarvis hat (first engagement → expectedRevision 0).
+  const created = await call("hive_hat_write", bosunA, {
+    hat: "jarvis",
+    expectedRevision: 0,
+    title: "jarvis — smart-home brain",
+    body: "# jarvis\n\n- never automate off light.garderob\n",
+    note: "first engagement",
+  })
+  check("wi122.create", /revision 1/.test(String(created)), `hat created through the tool (rev 1): ${String(created).slice(0, 80)}`)
+
+  // Registry rows exactly as a dispatch stamps them (registerChild is the
+  // hive_dispatch write path) — the worn set needs a ledger row to don onto.
+  const parent = childAgent("helmsman", "helmsman")
+  const stranger = childAgent("stranger", "stranger-session")
+  ctx.evolution.registerDispatchChildLedger({ childId: "child-A-session", address: "capability/jarvis-ops", label: "capability/jarvis-ops · WI-122 · hats:jarvis", parentSessionId: "helmsman", shape: "resident", wi: "WI-122" })
+  ctx.evolution.registerDispatchChildLedger({ childId: "child-B-session", address: "capability/jarvis-ops", label: "capability/jarvis-ops · WI-122 · hats:jarvis", parentSessionId: "helmsman", shape: "resident", wi: "WI-122" })
+
+  // Both bosuns don the hat (self-serve, inside their own sessions).
+  const donA = await call("hive_hat_don", bosunA, { hat: "jarvis" })
+  const donB = await call("hive_hat_don", bosunB, { hat: "jarvis" })
+  check("wi122.don-a", /donned \(self\) at revision 1/.test(String(donA)), "self-don records the worn set + read pointer")
+  check("wi122.don-b", /donned \(self\) at revision 1/.test(String(donB)), "the second wearer self-serves the same don path")
+
+  // Bosun B completes first: CAS write 1→2. A (wearing it at rev 1) must be
+  // notified through the hivemind mailbox.
+  const bWrite = await call("hive_hat_write", bosunB, {
+    hat: "jarvis",
+    expectedRevision: 1,
+    body: "# jarvis\n\n- never automate off light.garderob\n- mqtt broker moved (checked 2026-12-05)\n",
+    note: "handover delta: mqtt",
+  })
+  check("wi122.b-write", /revision 2/.test(String(bWrite)), `B's write lands at rev 2: ${String(bWrite).slice(0, 80)}`)
+  const aInbox = path.join(synth, ".helm/hivemind/inbox/mail-A")
+  const notices = fs.existsSync(aInbox) ? fs.readdirSync(aInbox).filter((f) => f.endsWith(".json")) : []
+  check("wi122.notice-delivered", notices.length === 1, `exactly one mailbox notice for the wearer (got ${notices.length})`)
+  if (notices.length === 1) {
+    const notice = JSON.parse(fs.readFileSync(path.join(aInbox, notices[0]), "utf8"))
+    check("wi122.notice-content", notice.content.includes('hat "jarvis" revision 1→2') && /re-read/.test(notice.content) && /expectedRevision 2/.test(notice.content), "the notice names hat, both revisions, re-read + the fresh expectedRevision")
+    check("wi122.notice-sender", notice.sender === "mail-B" && notice.recipient === "mail-A", "sender = the writer, recipient = the wearer's mailbox identity")
+  }
+  const bInbox = path.join(synth, ".helm/hivemind/inbox/mail-B")
+  const selfNotices = fs.existsSync(bInbox) ? fs.readdirSync(bInbox).length : 0
+  check("wi122.no-self-notice", selfNotices === 0, "the writer does not notify itself")
+
+  // Bosun A's handover write is STILL based on rev 1 → refused by the tool.
+  const aStale = await call("hive_hat_write", bosunA, {
+    hat: "jarvis",
+    expectedRevision: 1,
+    body: "# jarvis\n\nA's body\n",
+    note: "handover delta: alarm",
+  })
+  check("wi122.stale-refused", /stale base/.test(String(aStale)) && /revision 2/.test(String(aStale)), `the tool refuses the stale base and names the current revision: ${String(aStale).slice(0, 90)}`)
+  const hatAfterStale = fs.readFileSync(path.join(synth, ".helm/hats/jarvis.md"), "utf8")
+  check("wi122.stale-wrote-nothing", /^revision: 2$/m.test(hatAfterStale), "the refusal left the hat at rev 2 (a markdown dossier, not a JSON blob)")
+
+  // Re-read (carries the revision), merge against the fresh text, write again.
+  const reread = await call("hive_hat_read", bosunA, { hat: "jarvis" })
+  check("wi122.read-carries-revision", /revision: 2/.test(String(reread)) && /expectedRevision: 2/.test(String(reread)), "the read must return the revision alongside the text")
+  const aMerged = await call("hive_hat_write", bosunA, {
+    hat: "jarvis",
+    expectedRevision: 2,
+    body: "# jarvis\n\n- never automate off light.garderob\n- mqtt broker moved (checked 2026-12-05)\n- sector alarm integration added\n",
+    note: "handover delta: alarm (merged against rev 2)",
+  })
+  check("wi122.merged-write", /revision 3/.test(String(aMerged)), "the merged write lands at rev 3")
+  const finalHat = fs.readFileSync(path.join(synth, ".helm/hats/jarvis.md"), "utf8")
+  check("wi122.no-update-lost", finalHat.includes("mqtt broker moved") && finalHat.includes("sector alarm integration added"), "no update lost in either direction — both deltas in the dossier")
+
+  // ── New-hat acceptance: a hat authored mid-flight is discoverable ─────────
+  const flutter = await call("hive_hat_write", bosunB, {
+    hat: "flutter",
+    expectedRevision: 0,
+    title: "flutter — build discipline",
+    body: "# flutter\n\n- branch the working SDK\n",
+    note: "authored at handover",
+  })
+  check("wi122.new-hat-authored", /revision 1/.test(String(flutter)), "the second hat authors cleanly")
+  const wardrobe = await call("hive_hat_list", bosunA)
+  check("wi122.discovery-live", wardrobe.includes("flutter") && wardrobe.includes("jarvis"), "the running bosun's list reflects the new hat immediately (no respawn)")
+
+  // ── Roster lifecycle at the tool seam ─────────────────────────────────────
+  // (registry rows were stamped before the don scene)
+  const archived = await call("hive_crew_archive", parent, { child: "child-B-session", reason: "task part done" })
+  check("wi122.archive-ok", /bound to WI-122/.test(String(archived)) && /worn hats: jarvis@/.test(String(archived)), `archive keeps the WI + worn-hat linkage in the receipt: ${String(archived).slice(0, 90)}`)
+  check("wi122.archive-audit", fs.existsSync(path.join(synth, ".helm/agents/hive-children-audit.jsonl")), "the archive appended to the audit trail")
+  const strangerArchive = await call("hive_crew_archive", stranger, { child: "child-A-session" })
+  check("wi122.archive-owner-gated", /only the dispatching session/.test(String(strangerArchive)), "a non-dispatcher cannot archive someone else's child")
+  const restored = await call("hive_crew_restore", parent, { child: "child-B-session", reason: "reopened" })
+  check("wi122.restore-ok", /Restored/.test(String(restored)), "restore returns the child to the active roster")
+  const hatDonFreshLedger = await call("hive_hat_don", bosunA, { hat: "flutter" })
+  check("wi122.don-after-new-hat", /donned \(self\) at revision 1/.test(String(hatDonFreshLedger)), "the running bosun dons the newly discovered hat — same session, no respawn")
+
+  // The ledger integrity: worn set + archive state as the checklist reads them.
+  const ledger = JSON.parse(fs.readFileSync(path.join(synth, ".helm/agents/hive-children.json"), "utf8"))
+  const aRec = ledger.children["child-A-session"]
+  check("wi122.ledger-worn-set", aRec.hats.map((h) => h.hat).join(",") === "jarvis,flutter", `the worn set accumulated dispatch + mid-task dons: ${JSON.stringify(aRec.hats.map((h) => h.hat))}`)
+}
+
 fs.rmSync(synth, { recursive: true, force: true })
 const failed = results.filter((r) => !r.ok)
 console.log(`\n=== ${results.length - failed.length}/${results.length} passed ===`)

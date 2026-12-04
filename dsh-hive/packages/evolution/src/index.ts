@@ -69,6 +69,30 @@ import { parseCapabilityPersona, renderAgentCordisYml, type CapabilityPersona } 
 import { resolveCapabilityMaterial } from "./lib/material.js"
 import { pairCapabilityEntries } from "./lib/roster.js"
 import { optionalService } from "./lib/service-optional.js"
+// WI-122 — the bosun-lifecycle seam: the CAS hat store, the child registry
+// (task/hat binding + archive lifecycle ledger) and the read-only handover
+// checklist the board-close path composes its advisory from.
+import {
+  listHats,
+  readHat,
+  writeHat,
+  normaliseHatId,
+  isHatId,
+  type HatSummary,
+} from "./lib/hats.js"
+import {
+  readChildrenLedger,
+  registerChild,
+  donHat,
+  archiveChild,
+  restoreChild,
+  appendChildAudit,
+  activeWearersOf,
+  normaliseWiId,
+  updateChild,
+  type ChildRecord,
+} from "./lib/child-registry.js"
+import { handoverChecklist, formatHandoverAdvisory } from "./lib/handover.js"
 // Pure HELM role-policy tables (@hive/dsh-helm/roles) — the §2.4 role
 // detection. Import-type-clean discipline does NOT apply here: roles.ts is a
 // monorepo HIVE module (zero runtime @deepseek-ai imports of its own), the
@@ -117,6 +141,13 @@ const TEXT_OUT = {
   schema: { type: "string" },
   render: (_args: unknown, value: string): ContentBlock[] => [{ type: "text", text: value }],
 } as const
+
+// WI-122: parameter-schema shorthands for the new hat/crew tools (the same
+// shapes the @hive/dsh-helm seam uses — kept local: one file's worth of sugar,
+// not a new export).
+const reqStr = (description: string) => ({ type: "string", required: true, description } as const)
+const str = (description: string) => ({ type: "string", description } as const)
+const num = (description: string) => ({ type: "number", description } as const)
 
 /**
  * Every capability dispatch child composes THIS preset — explicitly, on every
@@ -254,6 +285,12 @@ export const HIVE_TOOL_NAMES = [
   "hive_send",
   "hive_children",
   "hive_doctrine",
+  "hive_hat_list",
+  "hive_hat_read",
+  "hive_hat_write",
+  "hive_hat_don",
+  "hive_crew_archive",
+  "hive_crew_restore",
 ] as const
 
 /**
@@ -414,6 +451,15 @@ export const HELM_TOOL_ALIASES: Readonly<Record<string, string>> = {
   hive_send: "helm_crew_send",
   hive_children: "helm_crew_children",
   hive_doctrine: "helm_doctrine",
+  // WI-122 — hats + child lifecycle (the same crew/hat family; the top-level
+  // helm_hat_* slot was unclaimed — helm_dispatch/status/prompt/collect/resume/
+  // cancel are the reserved bare-verb orchestrators, hats/crew-verbs are not).
+  hive_hat_list: "helm_hat_list",
+  hive_hat_read: "helm_hat_read",
+  hive_hat_write: "helm_hat_write",
+  hive_hat_don: "helm_hat_don",
+  hive_crew_archive: "helm_crew_archive",
+  hive_crew_restore: "helm_crew_restore",
   // ── @hive/dsh-evolution (10 summoned, turn-scoped) ───────────────────────
   hive_tick: "helm_tick",
   hive_spawn: "helm_spawn",
@@ -1941,6 +1987,19 @@ export class Evolution extends Service {
               description:
                 'Artifact ids to inject into the child\'s prompt VERBATIM (code-side; not re-typed): "I-012, W-007, SNG-003". These are the DREAM POINTERS lines the dreamcatcher returned (or ids you picked from hive_dream_rank) — the plugin reads the archive and appends the full artifact texts, so the worker gets the content and your context keeps only the pointers.',
             },
+            wi: {
+              type: "string",
+              description:
+                'WI-122 optional task binding: the board work item this child serves, e.g. "WI-122" (case/zero-padding forgiving). ' +
+                "The binding rides the child's registry record AND its durable label (so hive_children and the UI show the task); resident children only.",
+            },
+            hat: {
+              type: "string",
+              description:
+                'WI-122 optional initial hat outfit as a comma-separated list of hat ids: "jarvis, flutter". ' +
+                "Each hat must already exist in the wardrobe (hive_hat_list); a missing id refuses the whole dispatch BEFORE anything starts. " +
+                "The hats compose the child's initial outfit prompt and its registry record — mid-task donning extends the set (hive_hat_don); dispatch-time hats are never a ceiling. Resident children only.",
+            },
             label: {
               type: "string",
               description:
@@ -1970,6 +2029,47 @@ export class Evolution extends Service {
                 `builtin/${target.id} does not support shape "${shape}" — allowed: ${def.shapes.join(", ")}. ${def.shapeGuidance}`
               )
             }
+            // ── WI-122 — optional task/hat binding, preflighted before start ──
+            // Same fan-out discipline as the role presets: an invalid binding
+            // refuses the WHOLE dispatch before the first child starts.
+            let wiMeta: string | undefined
+            if (args.wi !== undefined && String(args.wi).trim() !== "") {
+              wiMeta = normaliseWiId(String(args.wi))
+              if (wiMeta === undefined) {
+                throw new Error(
+                  `hive_dispatch: invalid wi "${String(args.wi)}" — pass a board work item id like "WI-122" (case and zero-padding forgiven). Nothing was dispatched.`
+                )
+              }
+            }
+            let hatSlugs: string[] = []
+            if (args.hat !== undefined && String(args.hat).trim() !== "") {
+              hatSlugs = [...new Set(String(args.hat).split(",").map((h) => normaliseHatId(h)).filter((h) => h !== ""))]
+              const bad = hatSlugs.find((h) => !isHatId(h))
+              if (bad !== undefined) {
+                throw new Error(
+                  `hive_dispatch: invalid hat id "${bad}" — hat ids are lowercase letters, digits, dashes (1-64 chars). Nothing was dispatched.`
+                )
+              }
+              if ((wiMeta !== undefined || hatSlugs.length > 0) && shape !== "resident") {
+                throw new Error(
+                  `hive_dispatch: wi:/hat: bind RESIDENT children (the task's bosun) — a one-shot consult wears nothing and owns no task. ` +
+                    `Re-dispatch with shape "resident" (or drop the binding for the consult). Nothing was dispatched.`
+                )
+              }
+            }
+            const resolvedHats = hatSlugs.map((h) => {
+              const read = readHat(this.directory, h)
+              if (!read) {
+                throw new Error(
+                  `hive_dispatch: hat "${h}" is not in the wardrobe — NOTHING was dispatched. Run hive_hat_list for the current wardrobe ` +
+                    `(a hat your bosun needs and nobody authored yet is its handover delta, not a dispatch blocker).`
+                )
+              }
+              return { id: h, title: read.title, revision: read.revision }
+            })
+            const parentSessionId = String(
+              (parent.session as { id?: unknown } | undefined)?.id ?? (parent as { id?: unknown }).id ?? "",
+            )
             let persona: string
             if (def) {
               // Built-ins: their full plugin-side method, passed through
@@ -2061,6 +2161,24 @@ export class Evolution extends Service {
             }
             // The child's task prompt: the brief + (resolved dream artifacts).
             const taskPrompt = dreamBlock ? `${String(args.prompt)}\n\n${dreamBlock}` : String(args.prompt)
+            // WI-122: the initial hat outfit rides the task prompt (resident only —
+            // the preflight above refuses a one-shot binding).
+            const hatOutfitBlock = resolvedHats.length > 0 ? composeHatOutfitBlock(resolvedHats) : undefined
+            const childTaskPrompt = hatOutfitBlock ? `${taskPrompt}\n\n${hatOutfitBlock}` : taskPrompt
+            // The durable label carries the binding tail (WI + hats) AFTER the
+            // address prefix and the caller label — an empty meta composes the
+            // byte-identical pre-WI label.
+            const metaLabel =
+              shape === "resident" && (wiMeta !== undefined || resolvedHats.length > 0)
+                ? composeDispatchMetaLabel(
+                    address,
+                    args.label,
+                    {
+                      ...(wiMeta !== undefined ? { wi: wiMeta } : {}),
+                      ...(resolvedHats.length > 0 ? { hats: resolvedHats.map((h) => h.id) } : {}),
+                    },
+                  )
+                : composeDispatchLabel(address, args.label, shape === "one-shot" ? shape : undefined)
 
             if (shape === "one-shot") {
               const def2 = def!
@@ -2080,7 +2198,7 @@ export class Evolution extends Service {
               if (oneShotFilter) this.dispatchToolFilters.set(String(childId), oneShotFilter)
               const activation = await this.ctx.subagents.startActivation({
                 provider: "spawn",
-                label: composeDispatchLabel(address, args.label, "one-shot"),
+                label: metaLabel,
                 childId,
                 delivery: "caller",
                 signal: exec.signal,
@@ -2091,6 +2209,13 @@ export class Evolution extends Service {
                 // bosun-composed parent must not mint role-composed children).
                 agentPreset: CAPABILITY_CHILD_PRESET,
                 ...(agentOptions ? { agentOptions } : {}),
+              })
+              this.registerDispatchChildLedger({
+                childId: String(activation.childId),
+                address,
+                label: metaLabel,
+                parentSessionId,
+                shape: "one-shot",
               })
               this.markUsed(target.id, String(activation.childId))
               this.usageLog.append({ kind: "dispatch-activated", childId: String(activation.childId), address, shape })
@@ -2128,12 +2253,12 @@ export class Evolution extends Service {
             if (residentFilter) this.dispatchToolFilters.set(String(childId), residentFilter)
             const start = await this.ctx.subagents.startActivation({
               provider: "spawn",
-              label: composeDispatchLabel(address, args.label),
+              label: metaLabel,
               childId,
               delivery: "parent",
               signal: exec.signal,
               parent,
-              prompt: [{ type: "text", text: persona ? `${persona}\n\n---\n\n# Dispatched task\n\n${taskPrompt}` : taskPrompt }] as ContentBlock[],
+              prompt: [{ type: "text", text: persona ? `${persona}\n\n---\n\n# Dispatched task\n\n${childTaskPrompt}` : childTaskPrompt }] as ContentBlock[],
               // Web-gap fix: capability children compose `standard` EXPLICITLY
               // (never inherit the caller's composition — a helmsman- or
               // bosun-composed parent must not mint role-composed children).
@@ -2142,10 +2267,23 @@ export class Evolution extends Service {
               // model; dsh merges it over the parent's route child-side).
               ...(agentOptions ? { agentOptions } : {}),
             })
+            this.registerDispatchChildLedger({
+              childId: String(start.childId),
+              address,
+              label: metaLabel,
+              parentSessionId,
+              shape: "resident",
+              ...(wiMeta !== undefined ? { wi: wiMeta } : {}),
+              ...(resolvedHats.length > 0
+                ? { hatRevs: Object.fromEntries(resolvedHats.map((h) => [h.id, h.revision])) }
+                : {}),
+            })
             this.markUsed(target.id, String(start.childId))
             this.usageLog.append({ kind: "dispatch-activated", childId: String(start.childId), address, shape })
             return (
               `Dispatched ${target.kind === "builtin" ? `builtin/${target.id}` : `capability/${target.id}`} as a resident continuable child (session ${String(start.childId)}).` +
+              (wiMeta !== undefined ? ` Task binding: ${wiMeta} (registry + label).` : "") +
+              (resolvedHats.length > 0 ? ` Hats: ${resolvedHats.map((h) => `${h.id}@${h.revision}`).join(", ")} — the child's brief carries the outfit; hive_hat_don/read finish the wear.` : "") +
               (route ? ` Model route: ${routeLabel}.` : "") +
               (dreamNote ? ` ${dreamNote}` : "") +
               (def ? " Read-only tool filter re-applied at the child's creation window (I-070)." : "") +
@@ -2220,13 +2358,23 @@ export class Evolution extends Service {
         defineTool({
           name: "hive_children",
           description:
-            "List YOUR direct HIVE children — every resident and historical child session dispatched from this coordinator — with id, shape (resident/one-shot), and the dispatch label (always prefixed by the capability address, so list output doubles as the capability's live-instance view). The address book hive_send steers against.",
-          parameters: {},
-          execute: async (_args, exec) => {
+            "List YOUR direct HIVE children — every resident and historical child session dispatched from this coordinator — with id, shape (resident/one-shot), and the dispatch label (always prefixed by the capability address, so list output doubles as the capability's live-instance view). The address book hive_send steers against. " +
+            'WI-122 roster lifecycle: status defaults to "active" — archived children drop off the default roster but remain resumable (hive_send still cold-resumes them, WI linkage intact); pass status "archived" or "all" to see them. Task binding (WI-id) and worn hats ride the registry.',
+          parameters: {
+            status: {
+              type: "string",
+              description: 'Roster lifecycle filter (WI-122): "active" (default) | "archived" | "all".',
+            },
+          },
+          execute: async (args, exec) => {
             const parent = exec.agent as Agent | undefined
             if (!parent) throw new Error("hive_children must be called from within an agent turn (no calling agent in scope)")
             const parentSessionId = String((parent.session as { id?: unknown } | undefined)?.id ?? (parent as { id?: unknown }).id ?? "")
             if (!parentSessionId) throw new Error("hive_children: no resolvable session id on the calling agent")
+            const status = args.status === undefined || String(args.status).trim() === "" ? "active" : String(args.status)
+            if (status !== "active" && status !== "archived" && status !== "all") {
+              throw new Error(`hive_children: invalid status "${status}" — use "active" (default), "archived", or "all".`)
+            }
             let children
             try {
               // dsh 0.2.2-rc.2 (audit tmp/0.2.2rc1-to-0.2.2rc2/): the runtime's
@@ -2241,13 +2389,363 @@ export class Evolution extends Service {
               return `Child catalog unavailable: ${err instanceof Error ? err.message : String(err)}`
             }
             if (!children || children.length === 0) return "No HIVE children yet — dispatch with hive_dispatch; the result names each child's durable session id."
-            const lines = children.map((c) => `- ${String(c.id)} — ${c.mode}${"label" in c && c.label ? ` — ${c.label}` : ""}`)
-            return [`Your HIVE children (${lines.length}):`, ...lines].join("\n")
+            // WI-122: merge the child-registry ledger (task binding, worn hats,
+            // lifecycle state). A child with no ledger row (dispatched before
+            // the registry, or via plain startActivation) stays ACTIVE by
+            // definition — absence cannot archive a ship that is still sailing.
+            const ledger = readChildrenLedger(this.directory)
+            const rows = children
+              .map((c) => ({ c, rec: ledger.children[String(c.id)] }))
+              .filter(({ rec }) => {
+                if (status === "all") return true
+                const state = rec?.state ?? "active"
+                return state === status
+              })
+            const activeCount = children.filter((c) => (ledger.children[String(c.id)]?.state ?? "active") === "active").length
+            const archivedCount = children.length - activeCount
+            if (rows.length === 0) {
+              return (
+                `No children match roster status "${status}" (${children.length} tracked: ${activeCount} active, ${archivedCount} archived). ` +
+                `Pass status:"all" or "archived".`
+              )
+            }
+            const lines = rows.map(({ c, rec }) => {
+              let line = `- ${String(c.id)} — ${c.mode}`
+              if ("label" in c && c.label) line += ` — ${c.label}`
+              if (rec) {
+                if (rec.wi) line += ` · ${rec.wi}`
+                if (rec.hats.length > 0) line += ` · hats:${rec.hats.map((h) => `${h.hat}@${h.revAtDon}`).join(",")}`
+                line += rec.state === "archived"
+                  ? ` · ARCHIVED${rec.archivedAt ? ` ${rec.archivedAt.slice(0, 10)}` : ""}${rec.archiveReason ? ` (reason: ${rec.archiveReason})` : ""}`
+                  : ` · active`
+              } else {
+                line += ` · (untracked — pre-registry dispatch)`
+              }
+              return line
+            })
+            const rosterNote = archivedCount > 0 ? ` [roster: ${activeCount} active, ${archivedCount} archived — resumable via hive_send]` : ""
+            return [`Your HIVE children (${rows.length} shown of ${children.length}${rosterNote}):`, ...lines].join("\n")
           },
           output: TEXT_OUT,
         })
       )
       return () => { send(); childrenTool }
+    })
+
+    // ── WI-122 — hats self-serve + child lifecycle ───────────────────────────
+    // The hat wardrobe is the role-dossier store (lib/hats.ts: CAS revision
+    // control); the child registry (lib/child-registry.ts) tracks who wears
+    // what and the active→archived roster lifecycle. Wearer notification rides
+    // the hivemind mailbox (durable, file-first, cross-restart) through the
+    // onWrite callback on writeHat — the CAS core lives in the store, the
+    // transport here, never the reverse.
+    ctx.effect(() => {
+      // The hivemind service face the notifications need (optional — a
+      // standalone evolution install degrades to store-only writes, reported,
+      // never thrown; same W-090 law as the dream-archive probe).
+      interface HivemindMailLike {
+        send: (
+          sender: string,
+          recipient: string,
+          type: "question" | "info" | "result" | "request",
+          content: string,
+          groupId?: string,
+        ) => { filename: string; delivered: boolean }
+      }
+
+      /**
+       * The caller identity for wear/handover stamps — mirrors
+       * @hive/dsh-hivemind/src/index.ts resolveCaller EXACTLY (worker = the
+       * agent's id when it is not a bare-session uuid, else the coordinator
+       * address). Deliberately duplicated: hivemind does not export it and a
+       * cross-package import would invert the family boundary; the mirror is
+       * called out in both files' comments to keep in step.
+       */
+      const resolveCallerIdentity = (exec: { agent?: unknown }): { sessionID: string; worker: string } => {
+        const agent = exec.agent as { session?: { id?: string }; id?: string } | undefined
+        const sessionID = agent?.session?.id ?? agent?.id ?? "unknown-session"
+        const rawId = agent?.id
+        const worker = rawId && !rawId.startsWith("session-") ? rawId : "_coordinator"
+        return { sessionID, worker }
+      }
+
+      /** The write-stamp identity: a real mailbox identity, else the session id. */
+      const stampWriter = (sessionID: string, worker: string): string =>
+        worker !== "_coordinator" ? worker : sessionID || "unknown"
+
+      /** Hivemind-mailbox notice to every active wearer except the writer. */
+      const notifyHatWearers = (
+        ev: { hatId: string; fromRev: number; toRev: number; writer: string; note: string },
+        writerSessionID: string,
+      ): { notified: string[]; failed: string[] } => {
+        const notified: string[] = []
+        const failed: string[] = []
+        const wearers = activeWearersOf(this.directory, ev.hatId)
+        if (wearers.length === 0) return { notified, failed }
+        const horn = optionalService<HivemindMailLike>(ctx, "hivemind")
+        const content =
+          `[hat moved] hat "${ev.hatId}" revision ${ev.fromRev}→${ev.toRev} (writer ${ev.writer}${ev.note ? `, note: ${ev.note}` : ""}). ` +
+          `You are wearing this hat: re-read it (hive_hat_read) before relying on it, and BEFORE your handover write merge your delta against the fresh revision ` +
+          `(write with expectedRevision ${ev.toRev}). Archived Bosuns get no notice; on resume re-read all your hats.`
+        for (const w of wearers) {
+          if (w.childId === writerSessionID || (w.mail !== undefined && w.mail === ev.writer)) continue
+          const recipient = w.mail ?? w.childId
+          if (!horn) {
+            failed.push(`${recipient} (no hivemind service in this composition — the notice is undelivered)`)
+            continue
+          }
+          try {
+            const r = horn.send(ev.writer, recipient, "info", content)
+            notified.push(`${recipient} (${r.delivered ? "delivered live" : "queued"})`)
+          } catch (err) {
+            failed.push(`${recipient} (${err instanceof Error ? err.message : String(err)})`)
+          }
+        }
+        return { notified, failed }
+      }
+
+      const hatListTool = registerWithHelmAlias(
+        ctx.tools,
+        defineTool({
+          name: "hive_hat_list",
+          description:
+            "List the CURRENT hat wardrobe — every role dossier with its revision. Live: hats authored by another bosun mid-task appear here immediately (re-list any time; discovery is never one-shot at spawn). " +
+            "Wear one with hive_hat_don (it records the worn set on your child metadata and returns the read pointer), read with hive_hat_read, author/update with hive_hat_write.",
+          parameters: {},
+          output: TEXT_OUT,
+          execute: async () => {
+            const hats = listHats(this.directory)
+            if (hats.length === 0) {
+              return (
+                "The wardrobe is empty — no hats exist yet. First engagement in a new domain authors the hat " +
+                "(hive_hat_write, expectedRevision 0, with a `title`)."
+              )
+            }
+            const lines = [
+              `Wardrobe: ${hats.length} hat(s) — revisions are the CAS token for hive_hat_write.`,
+              "",
+            ]
+            for (const h of hats) {
+              const wearers = activeWearersOf(this.directory, h.id)
+              const wornNote = wearers.length > 0
+                ? ` worn by ${wearers.map((w) => `${w.wi ?? w.childId.slice(0, 8)} @${w.revAtDon}`).join(", ")}`
+                : ` unworn`
+              lines.push(`- ${h.id} @ rev ${h.revision} — ${h.title}${wornNote}`)
+              lines.push(`    updated ${h.updated.slice(0, 16).replace("T", " ")} · last writers: ${h.writers.slice(-2).join(" | ") || "(none stamped)"}`)
+              lines.push(`    ${h.excerpt}`)
+            }
+            lines.push("", "Don: hive_hat_don(hat) · read: hive_hat_read(hat) · update: hive_hat_write (expectedRevision = the rev above; 0 creates).")
+            return lines.join("\n")
+          },
+        }),
+      )
+
+      const hatReadTool = registerWithHelmAlias(
+        ctx.tools,
+        defineTool({
+          name: "hive_hat_read",
+          description:
+            "Read one hat dossier in full — returns the revision alongside the text (invariant: every read carries the revision; every write declares the revision it is based on). " +
+            "Wearing a hat means having read it; re-read after any change notice and before your handover write.",
+          parameters: {
+            hat: reqStr("Hat id (from hive_hat_list)"),
+          },
+          output: TEXT_OUT,
+          execute: async (args) => {
+            const id = normaliseHatId(String(args.hat ?? ""))
+            if (!isHatId(id)) {
+              return `Refused: "${String(args.hat ?? "")}" is not a hat id (lowercase [a-z0-9-], 1-64 chars). Run hive_hat_list for the wardrobe.`
+            }
+            const read = readHat(this.directory, id)
+            if (!read) {
+              return `No hat "${id}". Run hive_hat_list for the current wardrobe — new hats authored by other bosuns appear there the moment they land.`
+            }
+            const head = [
+              `hat: ${read.hat}`,
+              `revision: ${read.revision}`,
+              `title: ${read.title}`,
+              `updated: ${read.updated}`,
+              ...(read.writers.length > 0 ? [`writers:`, ...read.writers.slice(-3).map((w) => `  - ${w}`)] : []),
+              ...(read.malformed ? [`(MALFORMED FRONTMATTER — metadata block missing; treat with care)`] : []),
+              "---",
+            ]
+            return `${head.join("\n")}\n${read.body}\n${"---"}\nRevision ${read.revision}. Any update must carry expectedRevision: ${read.revision} (re-read + merge first if yours is older).`
+          },
+        }),
+      )
+
+      const hatWriteTool = registerWithHelmAlias(
+        ctx.tools,
+        defineTool({
+          name: "hive_hat_write",
+          description:
+            "Write a hat dossier (CAS). You supply the COMPLETE new body; the store stamps title/revision/updated/writer. " +
+            "expectedRevision is REQUIRED: the revision your write is based on (0 = create a new hat — first engagement authors its hat). " +
+            "A stale base is REFUSED with the current revision named: re-read the hat, merge your delta against THAT text, and write again — no blind last-writer-wins, ever. " +
+            "Every active wearer of the hat is notified via the hivemind mailbox (hat X moved rev N→M; re-read).",
+          parameters: {
+            hat: reqStr("Hat id (lowercase [a-z0-9-])"),
+            expectedRevision: num(
+              "REQUIRED: the revision this write is based on. 0 = create a new hat. Run hive_hat_read first — a stale base is refused, never merged.",
+            ),
+            body: reqStr(
+              "The complete new dossier BODY (everything after the metadata block — the store stamps the metadata). Empty is refused.",
+            ),
+            title: str("The one-line hat title (REQUIRED when creating, optional when updating — omit to keep the current title)."),
+            note: str("One-line note recorded with your writer stamp (e.g. 'handover delta for WI-122: sector alarm panel added')."),
+          },
+          output: TEXT_OUT,
+          execute: async (args, exec) => {
+            const { sessionID, worker } = resolveCallerIdentity(exec)
+            // The body the tool accepts is markdown prose; the model may still
+            // try to hand-write a frontmatter block — strip a leading one so
+            // the store's metadata stays authoritative.
+            let body = String(args.body ?? "")
+            const fm = body.match(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/)
+            if (fm) body = body.slice(fm[0].length)
+            const result = writeHat(this.directory, String(args.hat ?? ""), {
+              expectedRevision: typeof args.expectedRevision === "number" ? args.expectedRevision : Number.NaN,
+              body,
+              writer: stampWriter(sessionID, worker),
+              ...(typeof args.note === "string" && args.note.trim() !== "" ? { note: args.note } : {}),
+              ...(typeof args.title === "string" && args.title.trim() !== "" ? { title: args.title } : {}),
+              onWrite: (ev) => notifyHatWearers(ev, sessionID),
+            })
+            if (!result.ok) return result.message
+            const after = readHat(this.directory, result.hatId)
+            return (
+              `Written: hat "${result.hatId}" revision ${result.revision} (updated ${after?.updated.slice(0, 19).replace("T", " ")}). ` +
+              `Your handover checklist reads the wore-set from your child metadata — don it if you are not the author-with-the-hat-off: hive_hat_don(hat:"${result.hatId}"). ` +
+              `Hand edits of the .md do NOT bump the revision — always write through this tool.`
+            )
+          },
+        }),
+      )
+
+      const hatDonTool = registerWithHelmAlias(
+        ctx.tools,
+        defineTool({
+          name: "hive_hat_don",
+          description:
+            "Don a hat: records it in YOUR worn set (child metadata — the handover checklist and the roster read it) and returns the read pointer. " +
+            "Self-serve at any point in the task: dispatch-time hats are the initial outfit, never a ceiling; uncharted waters you shaped get AUTHORED at handover, not feared. " +
+            "A coordinator can also hand a (newly authored) hat to a running child: pass child:<session id> — the child continues in the same session, no respawn.",
+          parameters: {
+            hat: reqStr("Hat id (from hive_hat_list)"),
+            child: str(
+              "Optional: don on behalf of THIS child session id (coordinator hands a hat to a running child). Omit = self (don onto the calling session).",
+            ),
+          },
+          output: TEXT_OUT,
+          execute: async (args, exec) => {
+            const { sessionID, worker } = resolveCallerIdentity(exec)
+            const hatRaw = String(args.hat ?? "")
+            const hatId = normaliseHatId(hatRaw)
+            if (!isHatId(hatId)) {
+              return `Refused: "${hatRaw}" is not a hat id (lowercase [a-z0-9-], 1-64 chars). Run hive_hat_list for the wardrobe.`
+            }
+            const read = readHat(this.directory, hatId)
+            if (!read) {
+              return `No hat "${hatId}" to don. Run hive_hat_list — mid-task discovery is expected; a domain with no hat yet is YOUR handover delta (hive_hat_write, expectedRevision 0).`
+            }
+            const target = args.child === undefined || String(args.child).trim() === "" ? sessionID : String(args.child).trim()
+            if (target === sessionID) {
+              // self-don: the wearer records its mailbox identity so hat-change
+              // notices reach it (dispatch cannot know this id in advance).
+              const r = donHat(this.directory, { childId: target, hat: hatId, revAtDon: read.revision, via: "self", by: stampWriter(sessionID, worker), mail: worker })
+              if (!r.ok) return r.message
+              return (
+                `Hat "${hatId}" donned (self) at revision ${read.revision} — you are now wearing it, and the worn set rides your child metadata. ` +
+                `Read it now: hive_hat_read(hat:"${hatId}"). You will be notified via the hivemind mailbox if it moves.`
+              )
+            }
+            // steered-don: the caller must be the child's dispatcher (or the
+            // child itself — treated above).
+            const rec = readChildrenLedger(this.directory).children[target]
+            if (rec === undefined) {
+              return `Refused: ${target} has no child-registry record — hats ride dispatch metadata (children dispatched via hive_dispatch). Nothing was recorded.`
+            }
+            if (rec.parentSessionId !== undefined && rec.parentSessionId !== sessionID) {
+              return `Refused: only the session that dispatched ${target} can hand it a hat (its dispatcher is ${rec.parentSessionId}).`
+            }
+            const r = donHat(this.directory, { childId: target, hat: hatId, revAtDon: read.revision, via: "steered", by: stampWriter(sessionID, worker) })
+            if (!r.ok) return r.message
+            return (
+              `Hat "${hatId}" handed to ${target} (steered) at revision ${read.revision} — worn set updated on its registry record. ` +
+              `The child picks it up on its next turn: point it at hive_hat_read(hat:"${hatId}") to sail on.`
+            )
+          },
+        }),
+      )
+
+      const archiveTool = registerWithHelmAlias(
+        ctx.tools,
+        defineTool({
+          name: "hive_crew_archive",
+          description:
+            "Archive a finished child: move it active → archived in the roster. The session PERSISTS on disk and stays resumable (hive_send still cold-resumes it; its WI linkage and worn hats stay on the record) — it just leaves the default roster. " +
+            "This is the done-of-the-bosun: spawn on task start, archive when the task's part is done. Audit-logged.",
+          parameters: {
+            child: reqStr("The child's durable session id (hive_children lists them)"),
+            reason: str("Optional reason (recorded on the audit trail + roster row)."),
+          },
+          output: TEXT_OUT,
+          execute: async (args, exec) => {
+            const { sessionID } = resolveCallerIdentity(exec)
+            const childId = String(args.child ?? "").trim()
+            if (!childId) return "Refused: pass the child's durable session id (hive_children)."
+            const rec = readChildrenLedger(this.directory).children[childId]
+            if (rec === undefined) {
+              return `Refused: ${childId} has no child-registry record (children dispatched before the registry cannot be archived). Nothing was changed.`
+            }
+            if (rec.parentSessionId !== undefined && rec.parentSessionId !== sessionID) {
+              return `Refused: only the dispatching session archives its own child (dispatcher of ${rec.childId.slice(0, 8)}… is ${rec.parentSessionId}).`
+            }
+            const r = archiveChild(this.directory, {
+              childId,
+              by: sessionID,
+              ...(typeof args.reason === "string" && args.reason.trim() !== "" ? { reason: args.reason } : {}),
+            })
+            if (!r.ok) return r.message
+            const hats = r.record.hats.length > 0 ? ` worn hats: ${r.record.hats.map((h) => `${h.hat}@${h.revAtDon}`).join(", ")}` : ""
+            return (
+              `Archived ${r.record.childId.slice(0, 8)}…${r.record.wi ? ` (bound to ${r.record.wi})` : ""}${hats}. ` +
+              `Off the default roster (hive_children status:"archived"|"all" shows it; it stays resumable — hive_send cold-resumes it; its handover checklist stays on the record). Audit entry appended.`
+            )
+          },
+        }),
+      )
+
+      const restoreTool = registerWithHelmAlias(
+        ctx.tools,
+        defineTool({
+          name: "hive_crew_restore",
+          description:
+            "Restore an archived child to the active roster (e.g. its task reopened — the whole reason archive keeps the session resumable). Back on hive_children default; the Wi linkage and worn hats are untouched; audit-logged.",
+          parameters: {
+            child: reqStr("The child's durable session id (hive_children status:\"archived\" lists them)"),
+            reason: str("Optional reason (recorded on the audit trail)."),
+          },
+          output: TEXT_OUT,
+          execute: async (args, exec) => {
+            const { sessionID } = resolveCallerIdentity(exec)
+            const childId = String(args.child ?? "").trim()
+            if (!childId) return "Refused: pass the child's durable session id."
+            const rec = readChildrenLedger(this.directory).children[childId]
+            if (rec === undefined) {
+              return `Refused: ${childId} has no child-registry record. Nothing was changed.`
+            }
+            if (rec.parentSessionId !== undefined && rec.parentSessionId !== sessionID) {
+              return `Refused: only the dispatching session restores its own child (dispatcher is ${rec.parentSessionId}).`
+            }
+            const r = restoreChild(this.directory, { childId, by: sessionID, ...(typeof args.reason === "string" && args.reason.trim() !== "" ? { reason: args.reason } : {}) })
+            if (!r.ok) return r.message
+            return `Restored ${r.record.childId.slice(0, 8)}… to the active roster${r.record.wi ? ` (bound to ${r.record.wi})` : ""}. Its session persists as always — hive_send works as before. Audit entry appended.`
+          },
+        }),
+      )
+
+      return () => { hatListTool(); hatReadTool(); hatWriteTool(); hatDonTool(); archiveTool(); restoreTool() }
     })
 
     // ── hive_doctrine (TOKEN-ECONOMY D6) ──────────────────────────────────────
@@ -2680,6 +3178,41 @@ export class Evolution extends Service {
   markUsed = (capabilityName: string, sessionId: string): void => {
     markCapabilityUsed(this.directory, capabilityName, sessionId)
     this.ctx.emit("hive/capability-used", capabilityName, sessionId)
+  }
+
+  /**
+   * WI-122 — stamp the dispatch into the child-registry ledger (task/hat
+   * binding + roster lifecycle state). Best-effort by construction: registry
+   * trouble must never fail a started child (the roster would still show the
+   * session; the binding metadata would simply be absent). The audit entry is
+   * written by registerChild.
+   */
+  registerDispatchChildLedger = (init: {
+    childId: string
+    address: string
+    label: string
+    parentSessionId?: string
+    shape?: "resident" | "one-shot"
+    wi?: string
+    hatRevs?: Record<string, number>
+  }): ChildRecord => {
+    try {
+      return registerChild(this.directory, init)
+    } catch (err) {
+      this.ctx.logger?.warn?.("[evolution] child-registry stamp failed (dispatch proceeded)", {
+        childId: init.childId,
+        err: err instanceof Error ? err.message : String(err),
+      })
+      // Return a synthetic non-persisted record — callers only read normal fields.
+      return {
+        childId: init.childId,
+        address: init.address,
+        label: init.label,
+        hats: [],
+        state: "active",
+        dispatchedAt: new Date().toISOString(),
+      }
+    }
   }
 
   /** Run the energy tick. Guarded: skips if already ran today or no usage. */
@@ -3250,12 +3783,23 @@ export class Evolution extends Service {
         ...(reason ? { note: reason } : {}),
       })
       if (!r.ok) return { consumed: true, text: `✗ refused (${r.reason}): ${r.detail} — nothing was written.` }
+      // WI-122 — the handover advisory (spec decision: advisory-with-log ONLY,
+      // never a hard gate). Composed from artifacts (registry + hat store +
+      // residue journals), appended to the close receipt, and logged. The
+      // transition itself is never blocked by this path.
+      const advisory = formatHandoverAdvisory(handoverChecklist(this.directory, r.item.id))
+      try {
+        this.ctx.logger?.info?.("[board-close] handover advisory appended", { item: r.item.id })
+      } catch {
+        // the advisory text itself is the load-bearing surface; logging is best-effort
+      }
       return {
         consumed: true,
         text:
           `✓ closed ${r.item.id} ("${r.item.title}"): ${item.status} → done, badged done_without_dream (§5.4 — this completion has no dream, no artifacts, and the badge says so in the history).` +
           (reason ? ` Reason recorded on the transition: "${reason}".` : " No reason line was given.") +
-          ` Transition signed by:${this.boardSignedBy("board-close", input.sessionId)}. Ownership is UNCHANGED — /board-release ${r.item.id} frees this session to bind new work.`,
+          ` Transition signed by:${this.boardSignedBy("board-close", input.sessionId)}. Ownership is UNCHANGED — /board-release ${r.item.id} frees this session to bind new work.` +
+          `\n\n${advisory}`,
       }
     })()
   }
@@ -3623,6 +4167,46 @@ export function composeDispatchLabel(address: string, label?: string, shape?: Di
 }
 
 /**
+ * WI-122 — the task/hat metadata carriers on the durable label: the address
+ * stays the prefix (that contract is load-bearing — see composeDispatchLabel),
+ * the caller's label stays next, and the binding tail (board item, dispatch
+ * hats) is appended last. `labels carry WI-id + hats` is the spec's display
+ * invariant: hive_children and the DSH session list read the label, so the
+ * binding rides where every existing viewer already looks.
+ */
+export function composeDispatchMetaLabel(
+  address: string,
+  label: string | undefined,
+  meta: { wi?: string; hats?: readonly string[] },
+  shape?: DispatchShape,
+): string {
+  const base = composeDispatchLabel(address, label, shape)
+  const parts: string[] = []
+  if (meta.wi) parts.push(meta.wi)
+  if (meta.hats && meta.hats.length > 0) parts.push(`hats:${meta.hats.map((h) => normaliseHatId(h)).join("+")}`)
+  return parts.length > 0 ? `${base} · ${parts.join(" · ")}` : base
+}
+
+/**
+ * WI-122 — the dispatch-time hat outfit block (dispatch injects the initial
+ * pointers, self-serve extends it mid-task). Rides the task prompt so the
+ * child learns its outfit + the don contract before its first step.
+ */
+function composeHatOutfitBlock(
+  resolved: Array<{ id: string; title: string; revision: number }>,
+): string {
+  const lines = [
+    `# Hats for this task (initial outfit — dispatch-time is never a ceiling)`,
+    "",
+    ...resolved.map((h) => `- ${h.id} @ revision ${h.revision} — ${h.title}`),
+    "",
+    `Wear + read them now: call hive_hat_don for each (it records your worn set on your child metadata and returns the read pointer), then hive_hat_read. The worn set is what the handover checklist and the roster display.`,
+    `Mid-task drift into new domains: hive_hat_list always reflects the CURRENT wardrobe — don what exists (hive_hat_don), and when nothing exists for a domain you shaped, AUTHOR it at handover (hive_hat_write, expectedRevision 0 for a new hat; re-read + merge, then write against the fresh revision for an existing one).`,
+  ]
+  return lines.join("\n")
+}
+
+/**
  * Capability names owned by the plugin itself. With dispatch addressing this
  * guard has ONE job left: `/spawn` never manifests a capability whose name
  * would read as the built-in to muscle memory and tooling written before the
@@ -3706,6 +4290,47 @@ export { resolveCapabilityMaterial } from "./lib/material.js"
 // future consumer that needs pair-by-name enumeration without the service).
 export { pairCapabilityEntries } from "./lib/roster.js"
 export type { CapabilityDirEntry } from "./lib/roster.js"
+// WI-122: the hat store, child registry and handover checklist — exported for
+// the tests and any future consumer (the UI surface reads the ledgers, never
+// through the service).
+export {
+  listHats,
+  readHat,
+  writeHat,
+  hatSummary,
+  renderHatFrontmatter,
+  parseHatFile,
+  normaliseHatId,
+  isHatId,
+  hatsDir,
+  HATS_DIRNAME,
+} from "./lib/hats.js"
+export type { HatSummary, HatRead, HatWriteInput, HatWriteEvent, HatWriteResult, HatFrontmatter } from "./lib/hats.js"
+export {
+  readChildrenLedger,
+  writeChildrenLedger,
+  updateChild,
+  registerChild,
+  donHat,
+  archiveChild,
+  restoreChild,
+  appendChildAudit,
+  activeWearersOf,
+  childrenOfWi,
+  normaliseWiId,
+  childrenLedgerPath,
+  childrenAuditPath,
+} from "./lib/child-registry.js"
+export type {
+  ChildRecord,
+  ChildrenLedger,
+  ChildLifecycle,
+  HatDonVia,
+  WornHat,
+  ChildAuditEvent,
+} from "./lib/child-registry.js"
+export { handoverChecklist, formatHandoverAdvisory, hasDreamResidue } from "./lib/handover.js"
+export type { HandoverCheck } from "./lib/handover.js"
 // TOKEN-ECONOMY D1: the tier-routing surface — exported for the dispatch
 // tests and for any future consumer that needs to resolve routes without
 // booting the service.
