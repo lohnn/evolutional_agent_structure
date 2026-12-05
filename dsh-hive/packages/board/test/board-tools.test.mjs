@@ -127,8 +127,10 @@ test("b4 gate-sync runtime leg: every HIVE_TOOL_NAMES entry resolves via ctx.too
   )
   const block = evoSrc.slice(evoSrc.indexOf("export const HIVE_TOOL_NAMES"), evoSrc.indexOf("]", evoSrc.indexOf("export const HIVE_TOOL_NAMES")))
   const names = [...block.matchAll(/"(hive_[a-z0-9_]+)"/g)].map((m) => m[1])
-  // 27 baseline + D5 (hive_send, hive_children) + D6 (hive_doctrine) = 30
-  assert.equal(names.length, 30, `census 30, got ${names.length}`)
+  // 27 baseline + D5 (hive_send, hive_children) + D6 (hive_doctrine) = 30,
+  // then the WI-122 hat/crew family (+6: hive_hat_list/read/write/don +
+  // hive_crew_archive/restore) = 36
+  assert.equal(names.length, 36, `census 36, got ${names.length}`)
   // The deny-mask filter in evolution does HIVE_TOOL_NAMES.filter(n =>
   // ctx.tools.get(n) !== undefined). In THIS harness the board cohort is
   // registered: all 8 board names must SURVIVE that filter (never hidden),
