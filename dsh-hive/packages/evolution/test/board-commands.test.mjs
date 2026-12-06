@@ -290,7 +290,10 @@ for (const n of ["board-close", "board-release", "board-reopen"]) {
   // NOT_DONE on a queued item: the no-op consume.
   const queued = await createIdea(synth, { title: "queued never done" })
   const nVerdict = await oTool.execute({ id: queued.item.id }, { agent: adopter, signal: AbortSignal.timeout(4000) })
-  check("reopen.not-done", String(nVerdict).includes("never closed") && /hive_board_bind|bind it/.test(String(nVerdict)), "NOT_DONE consumes, routing to bind")
+  // P5 accepted BOTH spellings in the routing hint (the canonical
+  // helm_chart_bind landed in the wording during the naming wave; the pin
+  // stays behavior-first: it must name the bind tool or say bind it).
+  check("reopen.not-done", String(nVerdict).includes("never closed") && /hive_board_bind|helm_chart_bind|bind it/.test(String(nVerdict)), "NOT_DONE consumes, routing to bind")
   check("reopen.not-done-consumed", ctx.tools.get("hive_board_reopen", adopter) === undefined, "NOT_DONE consumed → retracted")
 
   // Wrong-owner TERMINAL-adjacent: another session's done item → ARMED (naming

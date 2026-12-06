@@ -99,6 +99,10 @@ await new Promise((r) => setTimeout(r, 120))
 // Precondition snapshot: what this composition really registered globally.
 const GLOBAL = new Set(ctx.tools.definitions().map((d) => d.name))
 const CHART = ["hive_board_list", "hive_board_search", "hive_board_read"]
+// WI-123 Phase 3: the chart splits into manage (Helmsman routes/spez —
+// carries it) and ownership (bind/assign — bosuns own; the Helmsman never
+// self-binds, it only assigns).
+const CHART_MANAGE = ["hive_board_create", "hive_board_respec", "hive_board_retitle", "hive_board_tag", "hive_board_assign"]
 const COMMS = ["hive_signal", "hive_listen", "hive_sent", "hive_retire"]
 const HELM_TOOLS = ["helm_dispatch", "helm_status", "helm_prompt", "helm_collect", "helm_resume", "helm_cancel"]
 const CARGO = ["hive_dispatch", "hive_send", "hive_children"]
@@ -110,7 +114,7 @@ const agentScope = (id, header = {}) => {
 }
 
 test("precondition: the harness census carries chart+comms+helm+cargo (not absence-by-not-installed)", () => {
-  for (const n of [...CHART, ...COMMS, ...HELM_TOOLS, ...CARGO]) {
+  for (const n of [...CHART, ...CHART_MANAGE, ...COMMS, ...HELM_TOOLS, ...CARGO]) {
     assert.ok(GLOBAL.has(n), `${n} must be registered globally in this harness`)
   }
 })
@@ -122,15 +126,17 @@ const helmsman = agentScope(HELM_SESSION, {})
 ctx.agentPresets.current = "helmsman"
 ctx.emit("agent/created", { agent: helmsman, source: "startup" })
 
-test("role exemption: comms + chart reads survive (the dormant mask NEVER hides them)", () => {
-  for (const n of [...CHART, ...COMMS, ...HELM_TOOLS]) {
+test("role exemption: comms + chart reads + chart MUTATION survive (the dormant mask NEVER hides them; WI-123 manage surface)", () => {
+  for (const n of [...CHART, ...CHART_MANAGE, ...COMMS, ...HELM_TOOLS]) {
     assert.ok(ctx.tools.get(n, helmsman) !== undefined,
       `${n} must be visible on the helmsman composition (§2.4 dormant exemption + role allow table)`)
   }
 })
 
 test("role gate subtracts cargo and chart mutation even though the dormant gate never ran", () => {
-  for (const n of [...CARGO, "hive_board_bind", "hive_board_create"]) {
+  // WI-123 Phase 3: hive_board_create RESURFACES on the manage-only station;
+  // the self-bind stays denied forever.
+  for (const n of [...CARGO, "hive_board_bind"]) {
     assert.ok(ctx.tools.get(n, helmsman) === undefined, `${n} must be denied on helmsman`)
   }
   for (const n of [...CARGO, "hive_board_bind"]) {
@@ -164,7 +170,11 @@ test("entering a role lifts the dormant holds and composes the role surface", ()
   for (const n of [...CHART, ...COMMS]) {
     assert.ok(ctx.tools.get(n, transition) !== undefined, `${n} visible after committed selection`)
   }
-  for (const n of [...CARGO, "hive_board_bind", "hive_board_create"]) {
+  // WI-123 Phase 3: the manage family is VISIBLE after selection; bind denied
+  for (const n of [...CHART_MANAGE]) {
+    assert.ok(ctx.tools.get(n, transition) !== undefined, `${n} visible by the role gate after selection (manage surface)`)
+  }
+  for (const n of [...CARGO, "hive_board_bind"]) {
     assert.ok(ctx.tools.get(n, transition) === undefined, `${n} denied by the role gate after selection`)
   }
 })
@@ -222,8 +232,14 @@ test("a stale builtin ledger row cannot overlay the bosun role census", () => {
   for (const n of HELM_TOOLS) {
     assert.ok(ctx.tools.get(n, bosunChild) !== undefined, `bosun keeps ${n} despite the stale dreamcatcher row`)
   }
-  for (const n of [...COMMS, ...CHART.filter((n) => n !== "hive_board_read"), ...CARGO]) {
+  // WI-123 Phase 3: the bosun census now CARRIES the chart surface (reads +
+  // manage + ownership) and the mail channel; denial remains for comms-of-
+  // record beyond the channel (sent/retire) and the orchestration cargo.
+  for (const n of [...["hive_sent", "hive_retire"], ...CARGO]) {
     assert.ok(ctx.tools.get(n, bosunChild) === undefined, `bosun still denies ${n} (role census governs)`)
+  }
+  for (const n of [...CHART, ...CHART_MANAGE, "hive_signal", "hive_listen"]) {
+    assert.ok(ctx.tools.get(n, bosunChild) !== undefined, `bosun keeps ${n} (WI-123 chart/mail surface)`)
   }
 })
 

@@ -686,7 +686,11 @@ check("dissolve.roster-single", postDissolve.length === 2 && postDissolve.every(
   check("b5.fail-no-item", b5cItem === undefined, "the failed seam wrote nothing (fail-quiet on board trouble)")
   check("b5.fail-warn-logged", warnCaptures.some(([m]) => m.includes("[board] awaken auto-register failed")), "warn '[board] awaken auto-register failed' logged")
   const briefC = b5c.__followups?.[0]?.content?.[0]?.text ?? ""
-  check("b5.fail-brief-note", briefC.includes("Board: auto-register could not run") && briefC.includes("hive_board_create"), "brief carries the non-fatal note with a next step (W-049)")
+  check(
+    "b5.fail-brief-note",
+    briefC.includes("Board: auto-register could not run") && (briefC.includes("hive_board_create") || briefC.includes("helm_chart_create")),
+    "brief carries the non-fatal note with a next step (W-049; P5 accepts either board-create spelling)"
+  )
   check("b5.fail-no-dangling", !briefC.includes("{{"), "failure path still leaves no dangling placeholders")
   fs.rmSync(boardDirPath, { force: true })
   fs.renameSync(path.join(synth, ".helm", "board.bak"), boardDirPath)
@@ -748,11 +752,14 @@ check("dissolve.roster-single", postDissolve.length === 2 && postDissolve.every(
     const out = await evolveCmd108.handler({ rawInput: "", agent: fakeAgent, commandId: `c_wi108_${before}`, attachments: [], signal: AbortSignal.timeout(2000) })
     if (out.kind !== "success") console.log(`   [wi108 probe] summon said: ${out.kind}: ${out.text}`)
     check(`wi108.summon.${before}`, out.kind === "success" && followups.length === before + 1, "/evolve summons the WI-108 pair and wakes the model")
-    check(
-      `wi108.brief.${before}`,
-      followups.at(-1).content[0].text.includes("hive_evolve") && followups.at(-1).content[0].text.includes("hive_evolve_apply"),
-      "the wake brief names both summoned tools (analysis + executor)"
-    )
+    const briefText = followups.at(-1).content[0].text
+    // P5: the brief may name either spelling of each summon (canonical
+    // helm_* names landed in the wake briefs during the naming wave) — the
+    // pin stays behavior-first: BOTH summons (analysis + executor) named.
+    const namesPair = (cause) =>
+      (/hive_evolve(?!_apply)/.test(briefText) || /helm_evolve(?!_apply)/.test(briefText)) &&
+      (briefText.includes("hive_evolve_apply") || briefText.includes("helm_evolve_apply"))
+    check(`wi108.brief.${before}`, namesPair(briefText), "the wake brief names both summoned tools (analysis + executor)")
     return {
       analysis: ctx.tools.get("hive_evolve", fakeAgent),
       apply: ctx.tools.get("hive_evolve_apply", fakeAgent),
