@@ -2843,6 +2843,54 @@ export class Evolution extends Service {
               return { id: h, title: read.title, revision: read.revision }
             })
 
+            // ── The model route (D1 discipline: explicit call arg, else inherit) ──
+            if (args.model !== undefined && String(args.model).trim() === "") {
+              throw new Error(`helm_peer_spawn: empty model override — pass "<provider>/<model-id>" or a bare "<model-id>"`)
+            }
+            // WI-124 — the inherit fix (live finding: peer/wi122-closeout):
+            // `inherit` resolved to NOTHING here and agents.create mints a
+            // session with no model route — its first turn fails. The
+            // peer pseudo-capability (peer/<mail>) carries no tier/env, so
+            // resolveModelRoute returns undefined for the omit-model call —
+            // which is the NORMAL Helmsman call. When no layer contributes,
+            // fall back to the HOST's agent default (agentDefaultModel
+            // .currentSelection() — the route a plain new session gets) and
+            // pass it EXPLICITLY as agentOptions; when even that yields
+            // nothing (no default configured), refuse LOUDLY before anything
+            // is spawned — a peer that cannot take its first turn is a
+            // dead session and a taken mail name.
+            let route = resolveModelRoute({
+              capabilityId: `peer/${mail}`,
+              callModel: args.model ? String(args.model) : undefined,
+              table: this.modelRoutes,
+            })
+            if (route === undefined) {
+              const defaulted = optionalService<{ currentSelection?: () => { provider?: string; model?: string } | null }>(
+                this.ctx,
+                "agentDefaultModel",
+              )?.currentSelection?.() ?? undefined
+              const provider = defaulted?.provider
+              const model = defaulted?.model
+              if (model !== undefined && model !== "") {
+                route = { model, ...(provider !== undefined && provider !== "" ? { provider } : {}), source: "agent-default" }
+                this.ctx.logger.info?.(`[model] peer/${mail}: ${provider ? `${provider}/` : ""}${model} (agent-default fallback — inherit mints an unrouted session)`)
+              } else {
+                throw new Error(
+                  `helm_peer_spawn: no model route resolved for this peer — inherit resolves to NOTHING on this deployment ` +
+                    `(no call model, no HIVE_MODEL_TIER_*/route table hit, peer pseudo-capabilities carry no declared tier, and no agent default is composed), ` +
+                    `and a peer session minted without a route fails its first turn (live finding: peer/wi122-closeout, 2026-12-06). ` +
+                    `Nothing was spawned. Re-call with model:"<provider>/<model-id>" (e.g. "berget/zai-org/GLM-5.3-Flash") — or compose an agent-default-model row in the profile first.`
+                )
+              }
+            }
+            const agentOptions = route
+              ? route.provider !== undefined
+                ? { provider: route.provider, model: route.model }
+                : { model: route.model }
+              : undefined
+            const routeLabel = route ? `${route.provider ? `${route.provider}/` : ""}${route.model} (${route.source})` : "inherit"
+            this.ctx.logger.info?.(`[model] peer/${mail}: ${routeLabel}`)
+
             // ── Address book: the caller's station row + the peer row ──
             // The spawner self-registers (the Helmsman IS a peer row — mail to
             // its address is what later delivers reports into this session).
@@ -2871,22 +2919,6 @@ export class Evolution extends Service {
             })
             if (!peerRes.ok) throw new Error(`helm_peer_spawn: ${peerRes.message}`)
 
-            // ── The model route (D1 discipline: explicit call arg, else inherit) ──
-            if (args.model !== undefined && String(args.model).trim() === "") {
-              throw new Error(`helm_peer_spawn: empty model override — pass "<provider>/<model-id>" or a bare "<model-id>"`)
-            }
-            const route = resolveModelRoute({
-              capabilityId: `peer/${mail}`,
-              callModel: args.model ? String(args.model) : undefined,
-              table: this.modelRoutes,
-            })
-            const agentOptions = route
-              ? route.provider !== undefined
-                ? { provider: route.provider, model: route.model }
-                : { model: route.model }
-              : undefined
-            const routeLabel = route ? `${route.provider ? `${route.provider}/` : ""}${route.model} (${route.source})` : "inherit"
-            this.ctx.logger.info?.(`[model] peer/${mail}: ${routeLabel}`)
 
             const label =
               args.label !== undefined && String(args.label).trim() !== ""

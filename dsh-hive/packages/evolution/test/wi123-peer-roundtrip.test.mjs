@@ -107,9 +107,13 @@ const dAgents = ctx.provide("agents", stubAgents)
 ctx.provide("agentPresets", stubPresets)
 ctx.provide("workspaceRegistry", stubWorkspaces)
 ctx.provide("sessionTitle", stubTitles)
-ctx.provide("agentDefaultModel", {
-  currentSelection: () => ({ provider: "berget", model: "zai-org/GLM-5.3-Flash" }),
-})
+// WI-124 — mutable holder: Scene 6 flips `route` to null to prove the
+// loud refusal (cordis refuses re-providing a registered root service).
+const stubDefaultModel = {
+  route: { provider: "berget", model: "zai-org/GLM-5.3-Flash" },
+  currentSelection: function () { return stubDefaultModel.route },
+}
+ctx.provide("agentDefaultModel", stubDefaultModel)
 
 const Board = (await import("@hive/dsh-board")).default
 const Hivemind = (await import("@hive/dsh-hivemind")).default
@@ -325,4 +329,33 @@ test("peer spawn is a station move: a delegated child is refused; helm_peers lis
     () => call("hive_peer_spawn", { brief: "x", name: "wi123-alpha", coordinator_mail: "helmsman" }, helmAgent),
     /belongs to peer row/,
   )
+})
+
+// ── Scene 6 (WI-124) — the inherit fix: no model arg resolves against the
+// HOST's agent default, passed EXPLICITLY as agentOptions; with no default
+// configured the spawn REFUSES LOUDLY before anything is minted (the live
+// finding: peer/wi122-closeout inherited nothing and failed its first turn).
+test("spawn route: inherit falls back to the agent default as explicit agentOptions; no default refuses loudly", async () => {
+  // (a) with the stubbed agentDefaultModel (berget/GLM), a model-less spawn
+  // carries the default route explicitly.
+  const cls = createdLog.length
+  await call("hive_peer_spawn", { brief: "inherit fix scene", name: "wi124-inherit-fix", coordinator_mail: "helmsman" }, helmAgent)
+  const spawned = createdLog[cls]
+  assert.equal(spawned.meta.agentPreset, "bosun")
+  assert.ok(spawned.options, "agentOptions present (the inherit mints nothing unrouted)")
+  assert.equal(spawned.options.model, "zai-org/GLM-5.3-Flash")
+  assert.equal(spawned.options.provider, "berget")
+  // (b) with NO default made available, the spawn refuses before minting:
+  // flip the mutable stub to null, expect the loud refusal, flip it back.
+  stubDefaultModel.route = null
+  const beforeRefusal = createdLog.length
+  const ledgerBefore = JSON.parse(fs.readFileSync(path.join(WS, ".helm/agents/hive-children.json"), "utf8"))
+  await assert.rejects(
+    () => call("hive_peer_spawn", { brief: "no default scene", name: "wi124-no-default", coordinator_mail: "helmsman" }, helmAgent),
+    /no model route resolved .*nothing was spawned/is,
+  )
+  assert.equal(createdLog.length, beforeRefusal, "nothing was created on the refusal")
+  const ledgerAfter = JSON.parse(fs.readFileSync(path.join(WS, ".helm/agents/hive-children.json"), "utf8"))
+  assert.equal(Object.keys(ledgerAfter.children).length, Object.keys(ledgerBefore.children).length, "no ledger row minted (the mail name stays free)")
+  stubDefaultModel.route = { provider: "berget", model: "zai-org/GLM-5.3-Flash" }
 })
