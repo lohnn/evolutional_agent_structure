@@ -50,6 +50,8 @@ import {
   type RetirementRecord,
   type Staleness,
 } from "./lib/hivemind.js"
+import fs from "node:fs"
+import path from "node:path"
 
 declare module "@deepseek-ai/cordis" {
   interface Context {
@@ -94,7 +96,34 @@ const HELM_COMMS_ALIASES: Readonly<Record<string, string>> = {
 } as const
 
 const helmAliasNote = (legacy: string): string =>
-  ` [HELM dual-name cycle: legacy "${legacy}" stays live — both names run this same tool until the P5 alias retirement.]`
+  ` [Canonical HELM name for the legacy "${legacy}" spelling — both names run this same tool until the P5 alias retirement (naming frozen now → one telemetry release counts actual tool-name usage → the legacy spelling drops).]`
+
+/** P5: the LEGACY side names the canonical twin too (canonical is primary; pure description text). */
+const helmLegacyNote = (canon: string): string =>
+  ` [Legacy compat alias of "${canon}" — the canonical HELM name is primary; both names run this same tool until the P5 alias retirement.]`
+
+/**
+ * P5 naming telemetry — one fire-and-forget
+ * `{ kind: "tool", tool: <invoked spelling> }` line per invocation into the
+ * SAME `.helm/hive-usage.jsonl` ledger evolution's UsageLog writes (the
+ * comms service carries the workspace root). The tool name comes from
+ * exec.name — THE INVOKED spelling — so the one shared execute closure
+ * counts alias calls under the alias name. A failed append is a lost
+ * telemetry line only, never a tool failure.
+ */
+const withToolUsage = (def: import("@deepseek-ai/dsh-tools").ToolDefinition, directory: string): import("@deepseek-ai/dsh-tools").ToolDefinition => ({
+  ...def,
+  execute: (args: unknown, exec: import("@deepseek-ai/dsh-tools").ToolRunContext) => {
+    try {
+      const file = path.join(directory, ".helm", "hive-usage.jsonl")
+      fs.mkdirSync(path.dirname(file), { recursive: true })
+      fs.appendFileSync(file, JSON.stringify({ ts: new Date().toISOString(), kind: "tool", tool: exec.name || def.name }) + "\n")
+    } catch {
+      // fire-and-forget telemetry — a lost line never breaks the call
+    }
+    return def.execute(args, exec)
+  },
+})
 
 const helmAlias = (def: import("@deepseek-ai/dsh-tools").ToolDefinition): import("@deepseek-ai/dsh-tools").ToolDefinition | undefined => {
   const alias = HELM_COMMS_ALIASES[def.name]
@@ -139,10 +168,22 @@ export class Hivemind extends Service {
       // canonical helm_comms_* twin of every definition it receives, on the
       // SAME schema/execute (see HELM_COMMS_ALIASES above) — the returned
       // disposer lifts both spellings together.
+      // P5: the ONE registration seam — wrap execute with the naming
+      // telemetry first, then register the legacy def (LEGACY note) and its
+      // helm_comms_* twin (CANONICAL note, base description) on the SAME
+      // instrumented def, so the ledger records the spelling the model
+      // actually called.
       const register = (def: import("@deepseek-ai/dsh-tools").ToolDefinition): (() => void) => {
-        const main = ctx.tools.register(def)
         const alias = helmAlias(def)
-        const aliasDisposer = alias ? ctx.tools.register(alias) : undefined
+        const instrumented = withToolUsage(def, this.directory)
+        const mainDef = alias
+          ? { ...instrumented, description: instrumented.description + helmLegacyNote(alias.name) }
+          : instrumented
+        const aliasDef = alias
+          ? { ...instrumented, name: alias.name, description: def.description + helmAliasNote(def.name) }
+          : undefined
+        const main = ctx.tools.register(mainDef)
+        const aliasDisposer = aliasDef ? ctx.tools.register(aliasDef) : undefined
         return () => { main(); aliasDisposer?.() }
       }
       const d1 = register(defineTool({
@@ -208,7 +249,7 @@ export class Hivemind extends Service {
           "Sender-side queue dashboard: every message YOU sent that was never read, with per-message staleness so live is told from sediment. " +
           "Broadcasts report their aggregate receipt (delivered to N sessions live). Status is read from the message FILE on disk: " +
           "'delivered, unread' means injected live but never acknowledged; 'pending' means never reached. " +
-          "Stale (sediment) messages are excluded from delivery but NOT deleted — retire them explicitly with hive_retire.",
+          "Stale (sediment) messages are excluded from delivery but NOT deleted — retire them explicitly with helm_comms_retire.",
         parameters: {},
         output: TEXT_OUT,
         execute: async (_args, exec) => {
@@ -352,7 +393,7 @@ export class Hivemind extends Service {
     ]
     if (live.length > 0) lines.push(`### Live`, ...live.map(render), ``)
     if (stale.length > 0) {
-      lines.push(`### Stale (excluded from delivery, NOT deleted — retire with hive_retire)`, ...stale.map(render))
+      lines.push(`### Stale (excluded from delivery, NOT deleted — retire with helm_comms_retire)`, ...stale.map(render))
     }
     return lines.join("\n")
   }

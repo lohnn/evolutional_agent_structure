@@ -366,3 +366,40 @@ test("p2: every standing-partition name has an alias twin (the expansion is tota
     assert.ok(map.has(n), `${n} must have a helm_* twin in the census map — else the alias leaks past the standing partition`)
   }
 })
+
+// ── P5 naming consolidation legs (BOSON-VISIBILITY-AND-NAMING-PLAN.md §4) ────
+
+// Freeze (still): every census package must paraphrase BOTH compat notes from
+// the same P5 wording — the canonical spelling is primary on both sides of
+// each pair, and the retirement path is documented where the notes are built.
+const P5_NOTE_MARKERS = ["Canonical HELM name for the legacy", "Legacy compat alias of", "P5 alias retirement", "canonical HELM name is primary"]
+
+test("p5: the compat notes carry the canonical-primary wording + retirement path in every census package", () => {
+  const pkgs = ["evolution", "board", "tools", "hivemind", "painpoints"]
+  for (const pkg of pkgs) {
+    const has = (needle) => {
+      let seen = false
+      walkTs(path.join(MONOREPO, "packages", pkg, "src"), (file) => {
+        if (fs.readFileSync(file, "utf8").includes(needle)) seen = true
+      })
+      return seen
+    }
+    for (const marker of P5_NOTE_MARKERS) {
+      assert.ok(has(marker), `${pkg}: the P5 note wording is missing "${marker}" — the notes drifted across packages`)
+    }
+  }
+})
+
+// Telemetry (move 2 of the retirement path): every census package appends one
+// kind:"tool" record keyed by the INVOKED spelling (exec.name) to the shared
+// .helm/hive-usage.jsonl — the data the retirement release will read.
+test("p5: every census package wires the naming telemetry (kind:tool, exec.name, shared ledger)", () => {
+  const pkgs = ["evolution", "board", "tools", "hivemind", "painpoints"]
+  for (const pkg of pkgs) {
+    let text = ""
+    walkTs(path.join(MONOREPO, "packages", pkg, "src"), (file) => { text += fs.readFileSync(file, "utf8") })
+    for (const needle of [`kind: "tool"`, "exec.name || def.name", "hive-usage.jsonl"]) {
+      assert.ok(text.includes(needle), `${pkg}: naming telemetry leg "${needle}" missing — the retirement release would lose this package's data`)
+    }
+  }
+})

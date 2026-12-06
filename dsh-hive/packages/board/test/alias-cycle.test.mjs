@@ -1,13 +1,16 @@
-// P2 dual-name alias cycle (helm-rebrand-design.md §2.5/§3): the 8
+// P2 dual-name alias cycle (helm-rebrand-design.md §2.5/§3): the 9
 // hive_board_* tools also register their canonical helm_chart_* twins on the
 // SAME definitions. Proven against the real Board service + real tools
 // runtime over an EMPTY synthetic board (the live store is never mounted):
 //   1. presence — all 8 helm_chart_* aliases resolve; old names untouched,
 //   2. schema-identity — alias.parameters deep-equals the twin's, the alias
 //      reuses the SAME execute/output.render function objects (no behavior
-//      fork), alias.description === legacy + the dual-name note,
+//      fork); the P5 descriptions: the canonical note names the legacy twin,
+//      the legacy note names the canonical twin (canonical is primary),
 //   3. behavior — a helm_chart_create alias call arrives on the real store
-//      with the identical receipt the old name produces.
+//      with the identical receipt the old name produces,
+//   4. P5 telemetry — every call appends one kind:"tool" line keyed by the
+//      INVOKED spelling to .helm/hive-usage.jsonl.
 import test from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
@@ -63,15 +66,37 @@ test("alias schema-identity: same parameters, same execute/output.render referen
   }
 })
 
-test("alias description = legacy description + the dual-name note (legacy description carries NO note)", () => {
+test("p5 notes: canonical primary — alias note names the legacy twin, legacy note names the canonical twin", () => {
   for (const [legacy, alias] of PAIRS) {
     const a = ctx.tools.get(legacy)
     const b = ctx.tools.get(alias)
-    assert.ok(b.description.startsWith(a.description), `${alias}: description extends the legacy text`)
-    assert.ok(b.description.includes(legacy), `${alias}: note names the legacy twin`)
-    assert.match(b.description, /dual-name cycle/, `${alias}: note names the cycle`)
-    assert.ok(!a.description.includes("dual-name cycle"), `${legacy}: old description untouched (no note injected)`)
+    assert.ok(a && b, `${legacy}/${alias} both resolve`)
+    // The canonical spelling is primary: BOTH sides name the canonical twin,
+    // both carry the retirement path (frozen → telemetry release → drop),
+    // and each description was extended (not replaced) by its note.
+    assert.ok(a.description.includes(`Legacy compat alias of "${alias}"`), `${legacy}: the legacy note names the canonical twin`)
+    assert.ok(a.description.includes("canonical HELM name is primary"), `${legacy}: the legacy note states canonical primary`)
+    assert.ok(a.description.includes("P5 alias retirement"), `${legacy}: the legacy note carries the retirement path`)
+    assert.ok(b.description.includes(`Canonical HELM name for the legacy "${legacy}" spelling`), `${alias}: the canonical note names the legacy twin`)
+    assert.ok(b.description.includes("P5 alias retirement"), `${alias}: the canonical note carries the retirement path`)
+    assert.ok(a.description.length > b.description.length - 200, `${legacy}: the base text is preserved, not replaced`)
   }
+})
+
+test("p5 telemetry: one kind:tool ledger line per invocation, keyed by the INVOKED spelling", async () => {
+  const ledger = path.join(WS, ".helm", "hive-usage.jsonl")
+  const list = ctx.tools.get("hive_board_list")
+  const chartList = ctx.tools.get("helm_chart_list")
+  const probeExec = { signal: AbortSignal.timeout(5000) } // no exec.name → the def's own name
+  await list.execute({}, probeExec)
+  await chartList.execute({}, { signal: AbortSignal.timeout(5000), name: "helm_chart_list" })
+  const lines = fs.readFileSync(ledger, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l))
+  const toolLines = lines.filter((r) => r.kind === "tool")
+  assert.ok(toolLines.length >= 2, `two telemetry lines after two calls (got ${toolLines.length})`)
+  const tools = toolLines.map((r) => r.tool)
+  assert.ok(tools.includes("hive_board_list"), `legacy call logged under its own spelling: ${tools.join(", ")}`)
+  assert.ok(tools.includes("helm_chart_list"), `alias call logged under helm_chart_list (exec.name honesty): ${tools.join(", ")}`)
+  for (const r of toolLines) assert.ok(r.ts, "telemetry lines carry ts")
 })
 
 test("alias behavior spot check: helm_chart_create files on the real store; old list reads it back", async () => {

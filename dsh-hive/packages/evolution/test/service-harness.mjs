@@ -586,7 +586,7 @@ check("dissolve.roster-single", postDissolve.length === 2 && postDissolve.every(
     "pointer lines keep the dreamPointerLine shape (artifact list and the 'none' form)"
   )
   check("compact.section-cap", (textC.match(/\(pre-compaction, artifacts:/g) ?? []).length === 5 && textC.includes("DRM-015") && !textC.includes("DRM-014"), `capped at 5 most recent dreams (6 offered)`)
-  check("compact.section-reminder", textC.includes('hive_dream_query(ids:"<artifact ids>")') && textC.includes("hive_dream_rank"), "block carries the post-compaction retrieval reminder")
+  check("compact.section-reminder", textC.includes('helm_dream_query(ids:"<artifact ids>")') && textC.includes("helm_dream_rank"), "block carries the post-compaction retrieval reminder")
   dropArchive()
 
   // 2) awakened + compact + archive DROPPED → the honest fallback line, no

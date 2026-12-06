@@ -94,6 +94,16 @@ spread of one definition):
    records keyed by address, not tool names — extend the usage log with a
    per-tool `tool:` field (one append in the tools' execute wrapper) and
    ship one quiet release to learn which spelling the models actually call.
+   **IMPLEMENTED 2026-12-06 (WI-123 Phase 5):** every census-wired tool now
+   appends `{ kind: "tool", tool: <invoked spelling> }` (from `exec.name`)
+   fire-and-forget — evolution via its `UsageLog` inside
+   `registerWithHelmAlias`, board/tools/hivemind/painpoints via their
+   per-package registration seams. The descriptions also moved to the
+   canonical-primary wording on BOTH sides of each pair (canonical note on
+   the helm_* twin, legacy compat-alias note on the hive_* def), and the
+   census/sync tests were repinned (dormant-open-surface's `slice(0,40)`
+   parse had silently stopped guarding past 40 pairs). What remains is the
+   quiet release + the retire step itself.
 3. **Retire**: flip `HELM_TOOL_ALIASES` to keep ONLY the canonical
    registration (delete the twin arm in `registerWithHelmAlias` callers per
    package), keep descriptions naming the retired spelling for one release,

@@ -69,7 +69,7 @@ test("composePostCompactionContext renders summary + pointer lines + retrieval r
   assert.ok(text.includes("- alpha (energy: 60) — the alpha capability"), "summary body untouched")
   assert.ok(text.includes("DRM-019 (pre-compaction, artifacts: I-048, W-019) — consolidate the /awaken port"), "pointer line keeps the dreamPointerLine shape with the artifact list")
   assert.ok(text.includes("DRM-018 (pre-compaction, artifacts: none) — dispatch material transport"), "empty artifact list renders as 'none'")
-  assert.ok(text.includes('hive_dream_query(ids:"<artifact ids>")') && text.includes("hive_dream_rank"), "carries the retrieval reminder (pointers only; full content stays in the archive)")
+  assert.ok(text.includes('helm_dream_query(ids:"<artifact ids>")') && text.includes("helm_dream_rank"), "carries the retrieval reminder (pointers only; full content stays in the archive; P5 canonical spelling)")
 })
 
 test("composePostCompactionContext truncates long intentions to the ~80-char excerpt", () => {

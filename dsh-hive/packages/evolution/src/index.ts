@@ -51,7 +51,7 @@ type DispatchChildId = NonNullable<SubagentStartSpec["childId"]>
 /** Tool face a dispatched child is restricted to (0.2.1 ToolRestriction shape). */
 type DispatchToolFilter = { allow?: readonly string[]; deny?: readonly string[] }
 import { createMessage, type ContentBlock } from "@deepseek-ai/dsh-llm"
-import { defineTool, type ParameterSchemaSpec, type ToolDefinition } from "@deepseek-ai/dsh-tools"
+import { defineTool, type ParameterSchemaSpec, type ToolDefinition, type ToolRunContext } from "@deepseek-ai/dsh-tools"
 import type { Agent } from "@deepseek-ai/dsh-agent"
 import { COORDINATOR_DOCTRINE, DORMANT_NOTICE, AWAKEN_BRIEF, REAWAKEN_BRIEF, CAPABILITY_STANDING, DOCTRINE_CHAPTERS, DOCTRINE_CHAPTER_TOPICS } from "./assets.js"
 import { recordAwakened, isAwakened, decideGate } from "./lib/sessions.js"
@@ -519,27 +519,73 @@ const expandToolFilter = (f: DispatchToolFilter | undefined): DispatchToolFilter
       }
 
 const HELM_ALIAS_NOTE = (legacy: string): string =>
-  ` [HELM dual-name cycle: legacy "${legacy}" stays live — both names run this same tool until the P5 alias retirement.]`
+  ` [Canonical HELM name for the legacy "${legacy}" spelling — both names run this same tool until the P5 alias retirement (naming frozen now → one telemetry release counts actual tool-name usage → the legacy spelling drops).]`
 
-/** The helm_* alias ToolDefinition twin — spread, never a fork (same schema, renderer, execute). */
-const helmAliasDef = (def: ToolDefinition): ToolDefinition | undefined => {
-  const alias = helmAliasOf(def.name)
-  if (alias === undefined) return undefined
-  return { ...def, name: alias, description: def.description + HELM_ALIAS_NOTE(def.name) }
+/**
+ * P5 naming consolidation — the LEGACY side of the pair documents the twin
+ * too: users of the old spelling must see that the canonical helm_* name is
+ * primary and why both still exist (the retirement path above). Both notes
+ * are pure description text — never behavior.
+ */
+const HELM_LEGACY_NOTE = (canon: string): string =>
+  ` [Legacy compat alias of "${canon}" — the canonical HELM name is primary; both names run this same tool until the P5 alias retirement.]`
+
+/**
+ * P5 naming telemetry — the data source for the retirement release. Every
+ * invocation through a census-wired registration appends ONE fire-and-forget
+ * record `{ kind: "tool", tool: <invoked spelling> }` to the SAME
+ * `.helm/hive-usage.jsonl` ledger the dispatch/settle records already use, so
+ * one telemetry release learns which of the two spellings the models actually
+ * call. The name comes from `exec.name` — THE INVOKED spelling, the same
+ * derivation the armed line and WI-074 already use — because both twin defs
+ * share ONE wrapped execute by reference (the wrapper wraps once, before the
+ * alias twin is derived). Appends BEFORE the body runs (every call counts,
+ * even a refused one) and never blocks or breaks a call: a failed append is a
+ * lost telemetry line, nothing else.
+ */
+const withToolUsage = (def: ToolDefinition, usage?: UsageLog): ToolDefinition => {
+  if (usage === undefined) return def
+  return {
+    ...def,
+    execute: (args: unknown, exec: ToolRunContext) => {
+      usage.append({
+        kind: "tool",
+        tool: exec.name || def.name,
+      })
+      return def.execute(args, exec)
+    },
+  }
 }
 
 /**
  * Register a definition AND its helm_* dual-name alias in one move. Returns
  * ONE combined disposer: unwinding lifts both spellings together (the
  * WI-037/WI-108 summon contract rides this — either spelling retracts the
- * pair). The alias shares the schema/output/execute BY REFERENCE.
+ * pair). The alias shares the (usage-wrapped) schema/output/execute BY
+ * REFERENCE. P5 wording: the CANONICAL twin's description names the legacy
+ * spelling as the compat alias, the LEGACY def's description names the
+ * canonical twin — both notes carry the retirement path.
+ * `usage` (the service's UsageLog; undefined in bare unit compositions) wires the naming telemetry.
  */
 const registerWithHelmAlias = (
   toolsCtx: { register(def: ToolDefinition): () => void },
+  usage: UsageLog | undefined,
   def: ToolDefinition
 ): (() => void) => {
-  const main = toolsCtx.register(def)
-  const aliasDef = helmAliasDef(def)
+  const instrumented = withToolUsage(def, usage)
+  const alias = helmAliasOf(def.name)
+  // The LEGACY registration carries the legacy note; the alias twin derives
+  // from the SAME instrumented def (one execute object) but from the
+  // ORIGINAL description text, so the two notes never stack.
+  const mainDef: ToolDefinition =
+    alias === undefined
+      ? instrumented
+      : { ...instrumented, description: instrumented.description + HELM_LEGACY_NOTE(alias) }
+  const aliasDef =
+    alias === undefined
+      ? undefined
+      : { ...instrumented, name: alias, description: def.description + HELM_ALIAS_NOTE(def.name) }
+  const main = toolsCtx.register(mainDef)
   const aliasDisposer = aliasDef ? toolsCtx.register(aliasDef) : undefined
   return () => {
     main()
@@ -1249,7 +1295,7 @@ export class Evolution extends Service {
 
       const d1 = ctx.commands.register({
         name: "tick",
-        description: "Run the HIVE energy tick now (decay unused, boost used capabilities) via a turn-scoped hive_tick tool.",
+        description: "Run the HIVE energy tick now (decay unused, boost used capabilities) via a turn-scoped helm_tick tool.",
         handler: (inv) => {
           const gate = requireAwake(inv)
           if (gate) return gate
@@ -1276,7 +1322,7 @@ export class Evolution extends Service {
 
       const d2 = ctx.commands.register({
         name: "spawn",
-        description: "Manifest a new HIVE capability preset via a turn-scoped hive_spawn tool.",
+        description: "Manifest a new HIVE capability preset via a turn-scoped helm_spawn tool.",
         input: { hint: "<name> — <description>" },
         handler: (inv) => {
           const gate = requireAwake(inv)
@@ -1344,7 +1390,7 @@ export class Evolution extends Service {
                     const dir = this.spawn(name, description, persona, modelTier)
                     return {
                       consumed: true,
-                      text: `Capability \`${name}\` manifested at ${dir} (energy 50${modelTier ? `, tier ${modelTier}` : ""}). Dispatch it with hive_dispatch (capability "${name}").`,
+                      text: `Capability \`${name}\` manifested at ${dir} (energy 50${modelTier ? `, tier ${modelTier}` : ""}). Dispatch it with helm_crew_dispatch (capability "${name}").`,
                     }
                   } catch (err) {
                     return {
@@ -1370,7 +1416,7 @@ export class Evolution extends Service {
 
       const d3 = ctx.commands.register({
         name: "dissolve",
-        description: "Return a HELM capability to the harbor (archive its preset) via a turn-scoped hive_dissolve tool.",
+        description: "Return a HELM capability to the harbor (archive its preset) via a turn-scoped helm_dissolve tool.",
         input: { hint: "<name>" },
         handler: (inv) => {
           const gate = requireAwake(inv)
@@ -1408,7 +1454,7 @@ export class Evolution extends Service {
       const d4 = ctx.commands.register({
         name: "evolve",
         description:
-          "Show the HIVE roster, energy and the mutation queue, and run the evolution analysis (turn-scoped hive_evolve); operator-approved charter mutations execute via the hive_evolve_apply executor in the same summon.",
+          "Show the HIVE roster, energy and the mutation queue, and run the evolution analysis (turn-scoped helm_evolve); operator-approved charter mutations execute via the helm_evolve_apply executor in the same summon.",
         handler: (inv) => {
           const gate = requireAwake(inv)
           if (gate) return gate
@@ -1438,7 +1484,7 @@ export class Evolution extends Service {
               }
             },
             "Run the evolution analysis: call the summoned tool for the live roster and the mutation queue, then report state, gaps, and any spawn/mutate/dissolve proposals. " +
-              "If the operator confirmed a pending mutation this turn (or points at an approved-but-unapplied record and its archived approval), execute it with `hive_evolve_apply` — carrying the operator's approval words verbatim — and report the executor's verification."
+              "If the operator confirmed a pending mutation this turn (or points at an approved-but-unapplied record and its archived approval), execute it with `helm_evolve_apply` — carrying the operator's approval words verbatim — and report the executor's verification."
           )
         },
       })
@@ -1463,7 +1509,7 @@ export class Evolution extends Service {
       // the registry — no extra mechanism.
       const d5 = ctx.commands.register({
         name: "awaken",
-        description: "Awaken this session as the Helmsman — the orchestrator persona at the Helm station of HELM (registry flip, doctrine, summon the turn-scoped hive_awaken_spawn tool).",
+        description: "Awaken this session as the Helmsman — the orchestrator persona at the Helm station of HELM (registry flip, doctrine, summon the turn-scoped helm_awaken_spawn tool).",
         input: { hint: "[context — what you are working on; a hint for the awakening dossier]" },
         // async: the B5 board seam awaits autoRegister; the command runtime
         // awaits the handler either way (B5 harness drives it with await).
@@ -1533,7 +1579,7 @@ export class Evolution extends Service {
             )
             return {
               kind: "success" as const,
-              text: "/awaken: already awakened — no state change. The re-awakening analysis (evolution-style gap analysis) has been handed to the agent with a turn-scoped hive_evolve tool.",
+              text: "/awaken: already awakened — no state change. The re-awakening analysis (evolution-style gap analysis) has been handed to the agent with a turn-scoped helm_evolve tool.",
             }
           }
 
@@ -1591,7 +1637,7 @@ export class Evolution extends Service {
                 const title = raw.trim() ? raw.trim() : `Session ${sessionId}`
                 const reg = await autoRegister(this.directory, sessionId, sessionId, title)
                 if (reg.action === "registered") {
-                  boardNote = `Board: registered work item ${reg.item.id} — "${reg.item.title}" (session-first; this session owns it; hive_board_list shows it).`
+                  boardNote = `Board: registered work item ${reg.item.id} — "${reg.item.title}" (session-first; this session owns it; helm_chart_list shows it).`
                 } else {
                   // W-049: name the outcome so the model can act on it.
                   boardNote = `Board: no new work item — outcome ${reg.action}${reg.item?.id ? ` (existing item ${reg.item.id})` : ""}.`
@@ -1600,7 +1646,7 @@ export class Evolution extends Service {
                 this.ctx.logger.warn?.("[board] awaken auto-register failed", { error: String(err), sessionId })
                 boardNote =
                   "Board: auto-register could not run for this awaken (board subsystem reported an error; the flip itself is unaffected — " +
-                  "check the board root, or file later with hive_board_create)."
+                  "check the board root, or file later with helm_chart_create)."
               }
             }
           }
@@ -1649,7 +1695,7 @@ export class Evolution extends Service {
           )
           return {
             kind: "success" as const,
-            text: `/awaken: HIVE awakened for session ${sessionId}. Registry recorded, hive tools lifted, coordinator doctrine registered, turn-scoped hive_awaken_spawn summoned — the awaken brief has been handed to the agent. ${boardNote}`,
+            text: `/awaken: HIVE awakened for session ${sessionId}. Registry recorded, hive tools lifted, coordinator doctrine registered, turn-scoped helm_awaken_spawn summoned — the awaken brief has been handed to the agent. ${boardNote}`,
           }
         },
       })
@@ -1665,7 +1711,7 @@ export class Evolution extends Service {
       // dossier would promise a roster the flip then contradicts).
       const d6 = ctx.commands.register({
         name: "status",
-        description: "View the HELM ecosystem — the crew manifest with energies, the harbor (dissolved), and the last tick — via a turn-scoped read-only hive_status tool.",
+        description: "View the HELM ecosystem — the crew manifest with energies, the harbor (dissolved), and the last tick — via a turn-scoped read-only helm_crew_status tool.",
         handler: (inv) => {
           const gate = requireAwake(inv)
           if (gate) return gate
@@ -1679,7 +1725,7 @@ export class Evolution extends Service {
                 "Return the HELM ecosystem dossier — the crew manifest (active capabilities) with energies, the harbor (dissolved capabilities), and the last tick. Read-only: it changes nothing.",
                 () => composeEcosystemSnapshot(this.snapshotSource())
               ),
-            "Show the HELM ecosystem state: call hive_status, then relay the crew manifest, the harbor, and the last tick. Add one-line observations if any are obvious (decay watchdogs, empty crew manifest) — no invented data."
+            "Show the HELM ecosystem state: call helm_crew_status, then relay the crew manifest, the harbor, and the last tick. Add one-line observations if any are obvious (decay watchdogs, empty crew manifest) — no invented data."
           )
         },
       })
@@ -1751,7 +1797,7 @@ export class Evolution extends Service {
                   type: "text",
                   text:
                     `[HIVE /dream] Dream surface open: the dreamtime tools are live until the dream completes ` +
-                    `— start with the dreamtime skill. hive_dream_complete closes the surface; ` +
+                    `— start with the dreamtime skill. helm_dream_complete closes the surface; ` +
                     `/dream releases it early or summons it again.`,
                 },
               ],
@@ -1760,7 +1806,7 @@ export class Evolution extends Service {
           )
           return {
             kind: "success" as const,
-            text: "/dream: dream surface open — the dreamtime tools are live until the dream completes; hive_dream_complete closes the surface, /dream releases it early or summons it again.",
+            text: "/dream: dream surface open — the dreamtime tools are live until the dream completes; helm_dream_complete closes the surface, /dream releases it early or summons it again.",
           }
         },
       })
@@ -1802,7 +1848,7 @@ export class Evolution extends Service {
       const d8 = ctx.commands.register({
         name: "board-close",
         description:
-          "Close a hive-board work item as DONE WITHOUT A DREAM (§5.4 escape hatch, badged on the item) via a turn-scoped hive_board_close tool; the reason line is recorded verbatim on the transition entry.",
+          "Close a hive-board work item as DONE WITHOUT A DREAM (§5.4 escape hatch, badged on the item) via a turn-scoped helm_chart_close tool; the reason line is recorded verbatim on the transition entry.",
         input: { hint: "[<WI-id>] [reason — the line recorded on the transition]" },
         handler: (inv) => {
           const gate = requireAwake(inv)
@@ -1840,7 +1886,7 @@ export class Evolution extends Service {
       const d9 = ctx.commands.register({
         name: "board-release",
         description:
-          "Release a hive-board work item's ownership: un-own, tombstone the released session into released_sessions[], re-stamp spec_hash — via a turn-scoped hive_board_release tool. The unblock for a done-but-still-owned item (WI-083) and for zombie in_progress rows.",
+          "Release a hive-board work item's ownership: un-own, tombstone the released session into released_sessions[], re-stamp spec_hash — via a turn-scoped helm_chart_release tool. The unblock for a done-but-still-owned item (WI-083) and for zombie in_progress rows.",
         input: { hint: "[<WI-id>] [todo|backlog — the column for an in_progress item, default todo]" },
         handler: (inv) => {
           const gate = requireAwake(inv)
@@ -1888,7 +1934,7 @@ export class Evolution extends Service {
       const d10 = ctx.commands.register({
         name: "board-reopen",
         description:
-          "Reopen a done hive-board work item (done → in_progress, ownership per WI-069's rule) via a turn-scoped hive_board_reopen tool. Tombstones in released_sessions[] are respected — a released session cannot re-own.",
+          "Reopen a done hive-board work item (done → in_progress, ownership per WI-069's rule) via a turn-scoped helm_chart_reopen tool. Tombstones in released_sessions[] are respected — a released session cannot re-own.",
         input: { hint: "[<WI-id>] [note — free text recorded on the transition]" },
         handler: (inv) => {
           const gate = requireAwake(inv)
@@ -1949,11 +1995,12 @@ export class Evolution extends Service {
     ctx.effect(() =>
       registerWithHelmAlias(
         ctx.tools,
+        this.usageLog,
         defineTool({
           name: "hive_dispatch",
           description:
             "Dispatch a HIVE worker as a child agent (address forms on the `capability` parameter).\n" +
-            "ALWAYS starts a NEW instance. To CONTINUE ongoing work with a child, do NOT re-dispatch: hive_send its durable session id (from the dispatch result, or hive_children for your live children). New parallel work on the same capability = dispatch again.\n" +
+            "ALWAYS starts a NEW instance. To CONTINUE ongoing work with a child, do NOT re-dispatch: helm_crew_send its durable session id (from the dispatch result, or helm_crew_children for your live children). New parallel work on the same capability = dispatch again.\n" +
             "Shapes: 'resident' (default) — background child; its report arrives as a message and it survives restarts. 'one-shot' — synchronous consult; the result returns inline as this tool's output. One-shot only for short, self-contained, result-shaped consults (dreamcatcher Recall); everything else stays resident.\n" +
             "The capability's own method plus the HIVE standing context are composed into the child automatically — write the TASK brief only (intent over implementation); do not re-teach the capability its own job.\n" +
             "builtin/dreamcatcher is read-only by construction and carries its Recall/Audit method on the plugin side — the prompt need only state the job (mode and scope), not the method.",
@@ -1973,7 +2020,7 @@ export class Evolution extends Service {
             shape: {
               type: "string",
               description:
-                "'resident' (default) — background child; its report arrives as a message and hive_send steers it later. " +
+                "'resident' (default) — background child; its report arrives as a message and helm_crew_send steers it later. " +
                 "'one-shot' — synchronous consult; the result returns inline. dreamcatcher Recall is the canonical one-shot; Audit stays resident; capability dispatches are always resident (workers are services, not calls).",
             },
             model: {
@@ -1985,32 +2032,32 @@ export class Evolution extends Service {
             dream_ids: {
               type: "string",
               description:
-                'Artifact ids to inject into the child\'s prompt VERBATIM (code-side; not re-typed): "I-012, W-007, SNG-003". These are the DREAM POINTERS lines the dreamcatcher returned (or ids you picked from hive_dream_rank) — the plugin reads the archive and appends the full artifact texts, so the worker gets the content and your context keeps only the pointers.',
+                'Artifact ids to inject into the child\'s prompt VERBATIM (code-side; not re-typed): "I-012, W-007, SNG-003". These are the DREAM POINTERS lines the dreamcatcher returned (or ids you picked from helm_dream_rank) — the plugin reads the archive and appends the full artifact texts, so the worker gets the content and your context keeps only the pointers.',
             },
             wi: {
               type: "string",
               description:
                 'WI-122 optional task binding: the board work item this child serves, e.g. "WI-122" (case/zero-padding forgiving). ' +
-                "The binding rides the child's registry record AND its durable label (so hive_children and the UI show the task); resident children only.",
+                "The binding rides the child's registry record AND its durable label (so helm_crew_children and the UI show the task); resident children only.",
             },
             hat: {
               type: "string",
               description:
                 'WI-122 optional initial hat outfit as a comma-separated list of hat ids: "jarvis, flutter". ' +
-                "Each hat must already exist in the wardrobe (hive_hat_list); a missing id refuses the whole dispatch BEFORE anything starts. " +
-                "The hats compose the child's initial outfit prompt and its registry record — mid-task donning extends the set (hive_hat_don); dispatch-time hats are never a ceiling. Resident children only.",
+                "Each hat must already exist in the wardrobe (helm_hat_list); a missing id refuses the whole dispatch BEFORE anything starts. " +
+                "The hats compose the child's initial outfit prompt and its registry record — mid-task donning extends the set (helm_hat_don); dispatch-time hats are never a ceiling. Resident children only.",
             },
             label: {
               type: "string",
               description:
                 "Human-readable suffix for the child's durable label — the dispatch ADDRESS is always its prefix " +
-                "(e.g. 'capability/fitd26-admin-ui · my-task'), so hive_children always identifies which capability a child belongs to. Omit for the plain address.",
+                "(e.g. 'capability/fitd26-admin-ui · my-task'), so helm_crew_children always identifies which capability a child belongs to. Omit for the plain address.",
             },
           },
           execute: async (args, exec) => {
             const parent = exec.agent as Agent | undefined
             if (!parent) {
-              throw new Error("hive_dispatch must be called from within an agent turn (no calling agent in scope)")
+              throw new Error("helm_crew_dispatch must be called from within an agent turn (no calling agent in scope)")
             }
             const target = parseDispatchTarget(args.capability)
             const def = target.kind === "builtin" ? BUILTIN_AGENTS[target.id] : undefined
@@ -2037,7 +2084,7 @@ export class Evolution extends Service {
               wiMeta = normaliseWiId(String(args.wi))
               if (wiMeta === undefined) {
                 throw new Error(
-                  `hive_dispatch: invalid wi "${String(args.wi)}" — pass a board work item id like "WI-122" (case and zero-padding forgiven). Nothing was dispatched.`
+                  `helm_crew_dispatch: invalid wi "${String(args.wi)}" — pass a board work item id like "WI-122" (case and zero-padding forgiven). Nothing was dispatched.`
                 )
               }
             }
@@ -2047,12 +2094,12 @@ export class Evolution extends Service {
               const bad = hatSlugs.find((h) => !isHatId(h))
               if (bad !== undefined) {
                 throw new Error(
-                  `hive_dispatch: invalid hat id "${bad}" — hat ids are lowercase letters, digits, dashes (1-64 chars). Nothing was dispatched.`
+                  `helm_crew_dispatch: invalid hat id "${bad}" — hat ids are lowercase letters, digits, dashes (1-64 chars). Nothing was dispatched.`
                 )
               }
               if ((wiMeta !== undefined || hatSlugs.length > 0) && shape !== "resident") {
                 throw new Error(
-                  `hive_dispatch: wi:/hat: bind RESIDENT children (the task's bosun) — a one-shot consult wears nothing and owns no task. ` +
+                  `helm_crew_dispatch: wi:/hat: bind RESIDENT children (the task's bosun) — a one-shot consult wears nothing and owns no task. ` +
                     `Re-dispatch with shape "resident" (or drop the binding for the consult). Nothing was dispatched.`
                 )
               }
@@ -2061,7 +2108,7 @@ export class Evolution extends Service {
               const read = readHat(this.directory, h)
               if (!read) {
                 throw new Error(
-                  `hive_dispatch: hat "${h}" is not in the wardrobe — NOTHING was dispatched. Run hive_hat_list for the current wardrobe ` +
+                  `helm_crew_dispatch: hat "${h}" is not in the wardrobe — NOTHING was dispatched. Run helm_hat_list for the current wardrobe ` +
                     `(a hat your bosun needs and nobody authored yet is its handover delta, not a dispatch blocker).`
                 )
               }
@@ -2100,7 +2147,7 @@ export class Evolution extends Service {
             // unknown tier value in preset.yml are all "no route" outcomes,
             // never errors and never a guessed provider (the OpenCode rule).
             if (args.model !== undefined && String(args.model).trim() === "") {
-              throw new Error(`hive_dispatch: empty model override — pass "<provider>/<model-id>" or a bare "<model-id>"`)
+              throw new Error(`helm_crew_dispatch: empty model override — pass "<provider>/<model-id>" or a bare "<model-id>"`)
             }
             const presetSpec = def ? undefined : readPresetModelSpec(path.join(this.capabilitiesPath, target.id))
             const route = resolveModelRoute({
@@ -2283,11 +2330,11 @@ export class Evolution extends Service {
             return (
               `Dispatched ${target.kind === "builtin" ? `builtin/${target.id}` : `capability/${target.id}`} as a resident continuable child (session ${String(start.childId)}).` +
               (wiMeta !== undefined ? ` Task binding: ${wiMeta} (registry + label).` : "") +
-              (resolvedHats.length > 0 ? ` Hats: ${resolvedHats.map((h) => `${h.id}@${h.revision}`).join(", ")} — the child's brief carries the outfit; hive_hat_don/read finish the wear.` : "") +
+              (resolvedHats.length > 0 ? ` Hats: ${resolvedHats.map((h) => `${h.id}@${h.revision}`).join(", ")} — the child's brief carries the outfit; helm_hat_don/read finish the wear.` : "") +
               (route ? ` Model route: ${routeLabel}.` : "") +
               (dreamNote ? ` ${dreamNote}` : "") +
               (def ? " Read-only tool filter re-applied at the child's creation window (I-070)." : "") +
-              ` Continue THIS child with hive_send(session: "${String(start.childId)}", message) when it holds relevant context; hive_children lists your children with their dispatch labels; dispatch again only for fresh or parallel work.`
+              ` Continue THIS child with helm_crew_send(session: "${String(start.childId)}", message) when it holds relevant context; helm_crew_children lists your children with their dispatch labels; dispatch again only for fresh or parallel work.`
             )
           },
           output: TEXT_OUT,
@@ -2310,15 +2357,16 @@ export class Evolution extends Service {
       // registerWithHelmAlias (helm_crew_send / helm_crew_children twins).
       const send = registerWithHelmAlias(
         ctx.tools,
+        this.usageLog,
         defineTool({
           name: "hive_send",
           description:
-            "Steer one of YOUR resident HIVE children — the durable session id a hive_dispatch result named — with one message. The child admits it at its nearest step boundary while running, starts a turn while idle, and cold-resumes from disk when not live. Direct children only (adjacency enforced by the runtime); the built-in send_message cannot reach subagent children.",
+            "Steer one of YOUR resident HIVE children — the durable session id a helm_crew_dispatch result named — with one message. The child admits it at its nearest step boundary while running, starts a turn while idle, and cold-resumes from disk when not live. Direct children only (adjacency enforced by the runtime); the built-in send_message cannot reach subagent children.",
           parameters: {
             session: {
               type: "string",
               required: true,
-              description: "The child's durable session id, exactly as the hive_dispatch result printed it.",
+              description: "The child's durable session id, exactly as the helm_crew_dispatch result printed it.",
             },
             message: {
               type: "string",
@@ -2328,11 +2376,11 @@ export class Evolution extends Service {
           },
           execute: async (args, exec) => {
             const parent = exec.agent as Agent | undefined
-            if (!parent) throw new Error("hive_send must be called from within an agent turn (no calling agent in scope)")
+            if (!parent) throw new Error("helm_crew_send must be called from within an agent turn (no calling agent in scope)")
             const sessionId = String(args.session ?? "").trim()
-            if (!sessionId) throw new Error("hive_send: empty session id — pass the durable id from the hive_dispatch result (hive_children lists them)")
+            if (!sessionId) throw new Error("helm_crew_send: empty session id — pass the durable id from the helm_crew_dispatch result (helm_crew_children lists them)")
             const message = String(args.message ?? "").trim()
-            if (!message) throw new Error("hive_send: empty message — say what the child should do with what it has")
+            if (!message) throw new Error("helm_crew_send: empty message — say what the child should do with what it has")
             try {
               // SessionId is a dsh-session branded type; evolution does not
               // depend on that package's types — the adjacency + durability
@@ -2345,7 +2393,7 @@ export class Evolution extends Service {
                 { signal: exec.signal }
               )
             } catch (err) {
-              return `Not delivered — ${sessionId}: ${err instanceof Error ? err.message : String(err)} (hive_children lists the children you can steer).`
+              return `Not delivered — ${sessionId}: ${err instanceof Error ? err.message : String(err)} (helm_crew_children lists the children you can steer).`
             }
             return `Message accepted for ${sessionId} — running → next step boundary; idle → new turn; was not live → cold-resumed from disk.`
           },
@@ -2355,11 +2403,12 @@ export class Evolution extends Service {
 
       const childrenTool = registerWithHelmAlias(
         ctx.tools,
+        this.usageLog,
         defineTool({
           name: "hive_children",
           description:
-            "List YOUR direct HIVE children — every resident and historical child session dispatched from this coordinator — with id, shape (resident/one-shot), and the dispatch label (always prefixed by the capability address, so list output doubles as the capability's live-instance view). The address book hive_send steers against. " +
-            'WI-122 roster lifecycle: status defaults to "active" — archived children drop off the default roster but remain resumable (hive_send still cold-resumes them, WI linkage intact); pass status "archived" or "all" to see them. Task binding (WI-id) and worn hats ride the registry.',
+            "List YOUR direct HIVE children — every resident and historical child session dispatched from this coordinator — with id, shape (resident/one-shot), and the dispatch label (always prefixed by the capability address, so list output doubles as the capability's live-instance view). The address book helm_crew_send steers against. " +
+            'WI-122 roster lifecycle: status defaults to "active" — archived children drop off the default roster but remain resumable (helm_crew_send still cold-resumes them, WI linkage intact); pass status "archived" or "all" to see them. Task binding (WI-id) and worn hats ride the registry.',
           parameters: {
             status: {
               type: "string",
@@ -2368,12 +2417,12 @@ export class Evolution extends Service {
           },
           execute: async (args, exec) => {
             const parent = exec.agent as Agent | undefined
-            if (!parent) throw new Error("hive_children must be called from within an agent turn (no calling agent in scope)")
+            if (!parent) throw new Error("helm_crew_children must be called from within an agent turn (no calling agent in scope)")
             const parentSessionId = String((parent.session as { id?: unknown } | undefined)?.id ?? (parent as { id?: unknown }).id ?? "")
-            if (!parentSessionId) throw new Error("hive_children: no resolvable session id on the calling agent")
+            if (!parentSessionId) throw new Error("helm_crew_children: no resolvable session id on the calling agent")
             const status = args.status === undefined || String(args.status).trim() === "" ? "active" : String(args.status)
             if (status !== "active" && status !== "archived" && status !== "all") {
-              throw new Error(`hive_children: invalid status "${status}" — use "active" (default), "archived", or "all".`)
+              throw new Error(`helm_crew_children: invalid status "${status}" — use "active" (default), "archived", or "all".`)
             }
             let children
             try {
@@ -2388,7 +2437,7 @@ export class Evolution extends Service {
             } catch (err) {
               return `Child catalog unavailable: ${err instanceof Error ? err.message : String(err)}`
             }
-            if (!children || children.length === 0) return "No HIVE children yet — dispatch with hive_dispatch; the result names each child's durable session id."
+            if (!children || children.length === 0) return "No HIVE children yet — dispatch with helm_crew_dispatch; the result names each child's durable session id."
             // WI-122: merge the child-registry ledger (task binding, worn hats,
             // lifecycle state). A child with no ledger row (dispatched before
             // the registry, or via plain startActivation) stays ACTIVE by
@@ -2423,7 +2472,7 @@ export class Evolution extends Service {
               }
               return line
             })
-            const rosterNote = archivedCount > 0 ? ` [roster: ${activeCount} active, ${archivedCount} archived — resumable via hive_send]` : ""
+            const rosterNote = archivedCount > 0 ? ` [roster: ${activeCount} active, ${archivedCount} archived — resumable via helm_crew_send]` : ""
             return [`Your HIVE children (${rows.length} shown of ${children.length}${rosterNote}):`, ...lines].join("\n")
           },
           output: TEXT_OUT,
@@ -2485,7 +2534,7 @@ export class Evolution extends Service {
         const horn = optionalService<HivemindMailLike>(ctx, "hivemind")
         const content =
           `[hat moved] hat "${ev.hatId}" revision ${ev.fromRev}→${ev.toRev} (writer ${ev.writer}${ev.note ? `, note: ${ev.note}` : ""}). ` +
-          `You are wearing this hat: re-read it (hive_hat_read) before relying on it, and BEFORE your handover write merge your delta against the fresh revision ` +
+          `You are wearing this hat: re-read it (helm_hat_read) before relying on it, and BEFORE your handover write merge your delta against the fresh revision ` +
           `(write with expectedRevision ${ev.toRev}). Archived Bosuns get no notice; on resume re-read all your hats.`
         for (const w of wearers) {
           if (w.childId === writerSessionID || (w.mail !== undefined && w.mail === ev.writer)) continue
@@ -2506,11 +2555,12 @@ export class Evolution extends Service {
 
       const hatListTool = registerWithHelmAlias(
         ctx.tools,
+        this.usageLog,
         defineTool({
           name: "hive_hat_list",
           description:
             "List the CURRENT hat wardrobe — every role dossier with its revision. Live: hats authored by another bosun mid-task appear here immediately (re-list any time; discovery is never one-shot at spawn). " +
-            "Wear one with hive_hat_don (it records the worn set on your child metadata and returns the read pointer), read with hive_hat_read, author/update with hive_hat_write.",
+            "Wear one with helm_hat_don (it records the worn set on your child metadata and returns the read pointer), read with helm_hat_read, author/update with helm_hat_write.",
           parameters: {},
           output: TEXT_OUT,
           execute: async () => {
@@ -2518,11 +2568,11 @@ export class Evolution extends Service {
             if (hats.length === 0) {
               return (
                 "The wardrobe is empty — no hats exist yet. First engagement in a new domain authors the hat " +
-                "(hive_hat_write, expectedRevision 0, with a `title`)."
+                "(helm_hat_write, expectedRevision 0, with a `title`)."
               )
             }
             const lines = [
-              `Wardrobe: ${hats.length} hat(s) — revisions are the CAS token for hive_hat_write.`,
+              `Wardrobe: ${hats.length} hat(s) — revisions are the CAS token for helm_hat_write.`,
               "",
             ]
             for (const h of hats) {
@@ -2534,7 +2584,7 @@ export class Evolution extends Service {
               lines.push(`    updated ${h.updated.slice(0, 16).replace("T", " ")} · last writers: ${h.writers.slice(-2).join(" | ") || "(none stamped)"}`)
               lines.push(`    ${h.excerpt}`)
             }
-            lines.push("", "Don: hive_hat_don(hat) · read: hive_hat_read(hat) · update: hive_hat_write (expectedRevision = the rev above; 0 creates).")
+            lines.push("", "Don: helm_hat_don(hat) · read: helm_hat_read(hat) · update: helm_hat_write (expectedRevision = the rev above; 0 creates).")
             return lines.join("\n")
           },
         }),
@@ -2542,23 +2592,24 @@ export class Evolution extends Service {
 
       const hatReadTool = registerWithHelmAlias(
         ctx.tools,
+        this.usageLog,
         defineTool({
           name: "hive_hat_read",
           description:
             "Read one hat dossier in full — returns the revision alongside the text (invariant: every read carries the revision; every write declares the revision it is based on). " +
             "Wearing a hat means having read it; re-read after any change notice and before your handover write.",
           parameters: {
-            hat: reqStr("Hat id (from hive_hat_list)"),
+            hat: reqStr("Hat id (from helm_hat_list)"),
           },
           output: TEXT_OUT,
           execute: async (args) => {
             const id = normaliseHatId(String(args.hat ?? ""))
             if (!isHatId(id)) {
-              return `Refused: "${String(args.hat ?? "")}" is not a hat id (lowercase [a-z0-9-], 1-64 chars). Run hive_hat_list for the wardrobe.`
+              return `Refused: "${String(args.hat ?? "")}" is not a hat id (lowercase [a-z0-9-], 1-64 chars). Run helm_hat_list for the wardrobe.`
             }
             const read = readHat(this.directory, id)
             if (!read) {
-              return `No hat "${id}". Run hive_hat_list for the current wardrobe — new hats authored by other bosuns appear there the moment they land.`
+              return `No hat "${id}". Run helm_hat_list for the current wardrobe — new hats authored by other bosuns appear there the moment they land.`
             }
             const head = [
               `hat: ${read.hat}`,
@@ -2576,6 +2627,7 @@ export class Evolution extends Service {
 
       const hatWriteTool = registerWithHelmAlias(
         ctx.tools,
+        this.usageLog,
         defineTool({
           name: "hive_hat_write",
           description:
@@ -2586,7 +2638,7 @@ export class Evolution extends Service {
           parameters: {
             hat: reqStr("Hat id (lowercase [a-z0-9-])"),
             expectedRevision: num(
-              "REQUIRED: the revision this write is based on. 0 = create a new hat. Run hive_hat_read first — a stale base is refused, never merged.",
+              "REQUIRED: the revision this write is based on. 0 = create a new hat. Run helm_hat_read first — a stale base is refused, never merged.",
             ),
             body: reqStr(
               "The complete new dossier BODY (everything after the metadata block — the store stamps the metadata). Empty is refused.",
@@ -2615,7 +2667,7 @@ export class Evolution extends Service {
             const after = readHat(this.directory, result.hatId)
             return (
               `Written: hat "${result.hatId}" revision ${result.revision} (updated ${after?.updated.slice(0, 19).replace("T", " ")}). ` +
-              `Your handover checklist reads the wore-set from your child metadata — don it if you are not the author-with-the-hat-off: hive_hat_don(hat:"${result.hatId}"). ` +
+              `Your handover checklist reads the wore-set from your child metadata — don it if you are not the author-with-the-hat-off: helm_hat_don(hat:"${result.hatId}"). ` +
               `Hand edits of the .md do NOT bump the revision — always write through this tool.`
             )
           },
@@ -2624,6 +2676,7 @@ export class Evolution extends Service {
 
       const hatDonTool = registerWithHelmAlias(
         ctx.tools,
+        this.usageLog,
         defineTool({
           name: "hive_hat_don",
           description:
@@ -2631,7 +2684,7 @@ export class Evolution extends Service {
             "Self-serve at any point in the task: dispatch-time hats are the initial outfit, never a ceiling; uncharted waters you shaped get AUTHORED at handover, not feared. " +
             "A coordinator can also hand a (newly authored) hat to a running child: pass child:<session id> — the child continues in the same session, no respawn.",
           parameters: {
-            hat: reqStr("Hat id (from hive_hat_list)"),
+            hat: reqStr("Hat id (from helm_hat_list)"),
             child: str(
               "Optional: don on behalf of THIS child session id (coordinator hands a hat to a running child). Omit = self (don onto the calling session).",
             ),
@@ -2642,11 +2695,11 @@ export class Evolution extends Service {
             const hatRaw = String(args.hat ?? "")
             const hatId = normaliseHatId(hatRaw)
             if (!isHatId(hatId)) {
-              return `Refused: "${hatRaw}" is not a hat id (lowercase [a-z0-9-], 1-64 chars). Run hive_hat_list for the wardrobe.`
+              return `Refused: "${hatRaw}" is not a hat id (lowercase [a-z0-9-], 1-64 chars). Run helm_hat_list for the wardrobe.`
             }
             const read = readHat(this.directory, hatId)
             if (!read) {
-              return `No hat "${hatId}" to don. Run hive_hat_list — mid-task discovery is expected; a domain with no hat yet is YOUR handover delta (hive_hat_write, expectedRevision 0).`
+              return `No hat "${hatId}" to don. Run helm_hat_list — mid-task discovery is expected; a domain with no hat yet is YOUR handover delta (helm_hat_write, expectedRevision 0).`
             }
             const target = args.child === undefined || String(args.child).trim() === "" ? sessionID : String(args.child).trim()
             if (target === sessionID) {
@@ -2656,14 +2709,14 @@ export class Evolution extends Service {
               if (!r.ok) return r.message
               return (
                 `Hat "${hatId}" donned (self) at revision ${read.revision} — you are now wearing it, and the worn set rides your child metadata. ` +
-                `Read it now: hive_hat_read(hat:"${hatId}"). You will be notified via the hivemind mailbox if it moves.`
+                `Read it now: helm_hat_read(hat:"${hatId}"). You will be notified via the hivemind mailbox if it moves.`
               )
             }
             // steered-don: the caller must be the child's dispatcher (or the
             // child itself — treated above).
             const rec = readChildrenLedger(this.directory).children[target]
             if (rec === undefined) {
-              return `Refused: ${target} has no child-registry record — hats ride dispatch metadata (children dispatched via hive_dispatch). Nothing was recorded.`
+              return `Refused: ${target} has no child-registry record — hats ride dispatch metadata (children dispatched via helm_crew_dispatch). Nothing was recorded.`
             }
             if (rec.parentSessionId !== undefined && rec.parentSessionId !== sessionID) {
               return `Refused: only the session that dispatched ${target} can hand it a hat (its dispatcher is ${rec.parentSessionId}).`
@@ -2672,7 +2725,7 @@ export class Evolution extends Service {
             if (!r.ok) return r.message
             return (
               `Hat "${hatId}" handed to ${target} (steered) at revision ${read.revision} — worn set updated on its registry record. ` +
-              `The child picks it up on its next turn: point it at hive_hat_read(hat:"${hatId}") to sail on.`
+              `The child picks it up on its next turn: point it at helm_hat_read(hat:"${hatId}") to sail on.`
             )
           },
         }),
@@ -2680,20 +2733,21 @@ export class Evolution extends Service {
 
       const archiveTool = registerWithHelmAlias(
         ctx.tools,
+        this.usageLog,
         defineTool({
           name: "hive_crew_archive",
           description:
-            "Archive a finished child: move it active → archived in the roster. The session PERSISTS on disk and stays resumable (hive_send still cold-resumes it; its WI linkage and worn hats stay on the record) — it just leaves the default roster. " +
+            "Archive a finished child: move it active → archived in the roster. The session PERSISTS on disk and stays resumable (helm_crew_send still cold-resumes it; its WI linkage and worn hats stay on the record) — it just leaves the default roster. " +
             "This is the done-of-the-bosun: spawn on task start, archive when the task's part is done. Audit-logged.",
           parameters: {
-            child: reqStr("The child's durable session id (hive_children lists them)"),
+            child: reqStr("The child's durable session id (helm_crew_children lists them)"),
             reason: str("Optional reason (recorded on the audit trail + roster row)."),
           },
           output: TEXT_OUT,
           execute: async (args, exec) => {
             const { sessionID } = resolveCallerIdentity(exec)
             const childId = String(args.child ?? "").trim()
-            if (!childId) return "Refused: pass the child's durable session id (hive_children)."
+            if (!childId) return "Refused: pass the child's durable session id (helm_crew_children)."
             const rec = readChildrenLedger(this.directory).children[childId]
             if (rec === undefined) {
               return `Refused: ${childId} has no child-registry record (children dispatched before the registry cannot be archived). Nothing was changed.`
@@ -2710,7 +2764,7 @@ export class Evolution extends Service {
             const hats = r.record.hats.length > 0 ? ` worn hats: ${r.record.hats.map((h) => `${h.hat}@${h.revAtDon}`).join(", ")}` : ""
             return (
               `Archived ${r.record.childId.slice(0, 8)}…${r.record.wi ? ` (bound to ${r.record.wi})` : ""}${hats}. ` +
-              `Off the default roster (hive_children status:"archived"|"all" shows it; it stays resumable — hive_send cold-resumes it; its handover checklist stays on the record). Audit entry appended.`
+              `Off the default roster (helm_crew_children status:"archived"|"all" shows it; it stays resumable — helm_crew_send cold-resumes it; its handover checklist stays on the record). Audit entry appended.`
             )
           },
         }),
@@ -2718,12 +2772,13 @@ export class Evolution extends Service {
 
       const restoreTool = registerWithHelmAlias(
         ctx.tools,
+        this.usageLog,
         defineTool({
           name: "hive_crew_restore",
           description:
-            "Restore an archived child to the active roster (e.g. its task reopened — the whole reason archive keeps the session resumable). Back on hive_children default; the Wi linkage and worn hats are untouched; audit-logged.",
+            "Restore an archived child to the active roster (e.g. its task reopened — the whole reason archive keeps the session resumable). Back on helm_crew_children default; the Wi linkage and worn hats are untouched; audit-logged.",
           parameters: {
-            child: reqStr("The child's durable session id (hive_children status:\"archived\" lists them)"),
+            child: reqStr("The child's durable session id (helm_crew_children status:\"archived\" lists them)"),
             reason: str("Optional reason (recorded on the audit trail)."),
           },
           output: TEXT_OUT,
@@ -2740,7 +2795,7 @@ export class Evolution extends Service {
             }
             const r = restoreChild(this.directory, { childId, by: sessionID, ...(typeof args.reason === "string" && args.reason.trim() !== "" ? { reason: args.reason } : {}) })
             if (!r.ok) return r.message
-            return `Restored ${r.record.childId.slice(0, 8)}… to the active roster${r.record.wi ? ` (bound to ${r.record.wi})` : ""}. Its session persists as always — hive_send works as before. Audit entry appended.`
+            return `Restored ${r.record.childId.slice(0, 8)}… to the active roster${r.record.wi ? ` (bound to ${r.record.wi})` : ""}. Its session persists as always — helm_crew_send works as before. Audit entry appended.`
           },
         }),
       )
@@ -2756,6 +2811,7 @@ export class Evolution extends Service {
     ctx.effect(() => {
       const doctrine = registerWithHelmAlias(
         ctx.tools,
+        this.usageLog,
         defineTool({
           name: "hive_doctrine",
           description:
@@ -2850,6 +2906,7 @@ export class Evolution extends Service {
     // drops both, and the consumption gate applies to both.
     disposer = registerWithHelmAlias(
       agentCtx.tools,
+      this.usageLog,
       defineTool({
         name,
         description,
@@ -3343,7 +3400,7 @@ export class Evolution extends Service {
         text:
           "Decline recorded: an empty `capabilities` array is an explicit decline of the awakening's spawn approval " +
           "— 0 entries requested, 0 manifested, nothing to correct. The summon is consumed and retracted; " +
-          "no further spawning is possible through hive_awaken_spawn.",
+          "no further spawning is possible through helm_awaken_spawn.",
       }
     }
     if (!Array.isArray(list)) {
@@ -3362,7 +3419,7 @@ export class Evolution extends Service {
         consumed: false,
         text:
           "HIVE awakening manifests: refused — no payload was processed.\n\n" +
-          `✗ refused (payload): the \`hive_awaken_spawn\` tool needs a NON-EMPTY \`capabilities\` array of entry objects; ` +
+          `✗ refused (payload): the \`helm_awaken_spawn\` tool needs a NON-EMPTY \`capabilities\` array of entry objects; ` +
           `${received} — ${CANONICAL_SPAWN_ENTRY}. ` +
           "(An empty `capabilities: []` would instead be recorded as an explicit decline.)",
       }
@@ -3439,7 +3496,7 @@ export class Evolution extends Service {
     const open = store.mutations.filter((m) => m.status === "proposed" || m.status === "approved")
     const closed = store.mutations.filter((m) => m.status === "applied" || m.status === "voided")
     if (open.length === 0 && closed.length === 0) {
-      lines.push("  (no mutation records — an approved charter mutation is carried to hive_evolve_apply with its proposal text, operator approval words verbatim, and evidence)")
+      lines.push("  (no mutation records — an approved charter mutation is carried to helm_evolve_apply with its proposal text, operator approval words verbatim, and evidence)")
       return lines.join("\n")
     }
     for (const m of [...open, ...closed]) {
@@ -3496,7 +3553,7 @@ export class Evolution extends Service {
         consumed: false,
         text:
           "✗ refused: missing mutation `id` (a slug like 'retrain-orchestrator-charter-p2'). Nothing was written. " +
-          "Re-call with id/target/approval; the queue view from hive_evolve lists pending ids.",
+          "Re-call with id/target/approval; the queue view from helm_evolve lists pending ids.",
       }
     }
     const target = typeof args.target === "string" ? args.target.trim() : ""
@@ -3709,7 +3766,7 @@ export class Evolution extends Service {
             consumed: false,
             text:
               `✗ refused: id "${String(raw)}" is not a work-item id (WI-<digits>; case and zero-padding are forgiven). ` +
-              `Nothing was written. Re-call with id:"WI-024" — hive_board_list lists ids.`,
+              `Nothing was written. Re-call with id:"WI-024" — helm_chart_list lists ids.`,
           },
         }
       }
@@ -3737,7 +3794,7 @@ export class Evolution extends Service {
           consumed: false,
           text:
             `✗ refused: no work item ${id} exists on this board. Nothing was written. ` +
-            `Re-call with the corrected id (hive_board_list lists ids; done items need status:"all").`,
+            `Re-call with the corrected id (helm_chart_list lists ids; done items need status:"all").`,
         },
       }
     }
@@ -3904,7 +3961,7 @@ export class Evolution extends Service {
         consumed: true,
         text:
           `✓ nothing to reopen: ${item.id} ("${item.title}") is ${item.status} — a queued item was never closed. ` +
-          `The summon is spent; opening a queued item is hive_board_bind's job, not a reopen.`,
+          `The summon is spent; opening a queued item is helm_chart_bind's job, not a reopen.`,
       }
     }
     if (item.owner_session !== null && item.owner_session !== input.sessionId) {
@@ -4127,7 +4184,7 @@ export const BUILTIN_AGENTS: Record<string, BuiltinAgentDef> = {
 export function parseDispatchTarget(spec: string): { kind: "builtin" | "capability"; id: string } {
   const trimmed = spec.trim()
   if (!trimmed) {
-    throw new Error(`hive_dispatch: empty address — pass "capability/<name>", "builtin/<id>", or a bare "<name>"`)
+    throw new Error(`helm_crew_dispatch: empty address — pass "capability/<name>", "builtin/<id>", or a bare "<name>"`)
   }
   if (trimmed.startsWith("builtin/")) {
     const id = trimmed.slice("builtin/".length)
@@ -4200,8 +4257,8 @@ function composeHatOutfitBlock(
     "",
     ...resolved.map((h) => `- ${h.id} @ revision ${h.revision} — ${h.title}`),
     "",
-    `Wear + read them now: call hive_hat_don for each (it records your worn set on your child metadata and returns the read pointer), then hive_hat_read. The worn set is what the handover checklist and the roster display.`,
-    `Mid-task drift into new domains: hive_hat_list always reflects the CURRENT wardrobe — don what exists (hive_hat_don), and when nothing exists for a domain you shaped, AUTHOR it at handover (hive_hat_write, expectedRevision 0 for a new hat; re-read + merge, then write against the fresh revision for an existing one).`,
+    `Wear + read them now: call helm_hat_don for each (it records your worn set on your child metadata and returns the read pointer), then helm_hat_read. The worn set is what the handover checklist and the roster display.`,
+    `Mid-task drift into new domains: helm_hat_list always reflects the CURRENT wardrobe — don what exists (helm_hat_don), and when nothing exists for a domain you shaped, AUTHOR it at handover (helm_hat_write, expectedRevision 0 for a new hat; re-read + merge, then write against the fresh revision for an existing one).`,
   ]
   return lines.join("\n")
 }
@@ -4236,7 +4293,7 @@ export function assertCapabilityNameUsable(name: string): void {
 export function parseModelSpec(modelSpec: string): { provider?: string; model: string } {
   const trimmed = modelSpec.trim()
   if (!trimmed) {
-    throw new Error(`hive_dispatch: empty model override — pass "<provider>/<model-id>" or a bare "<model-id>"`)
+    throw new Error(`helm_crew_dispatch: empty model override — pass "<provider>/<model-id>" or a bare "<model-id>"`)
   }
   const slash = trimmed.indexOf("/")
   if (slash === -1) return { model: trimmed }

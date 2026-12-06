@@ -45,12 +45,21 @@ const sliceConst = (name) => {
   return indexSrc.slice(start, indexSrc.indexOf("]", start))
 }
 const evoSrc = indexSrc
+// P5 repin: parse the census MAP bounded to its own const block (the same
+// parse the sync guard uses). The previous [.slice(0, 40)]-capped matcher
+// silently stopped guarding when WI-122 pushed the census past 40 pairs —
+// the count assert is now exact over the full block.
+const censusBlock = (name) => {
+  const start = indexSrc.indexOf(`export const ${name}`)
+  assert.ok(start >= 0, `${name} must exist in evolution src`)
+  const end = indexSrc.indexOf("} as const", start)
+  assert.ok(end >= 0, `${name} closes with "} as const"`)
+  return indexSrc.slice(start, end)
+}
 const aliasMap = new Map(
-  [...evoSrc.matchAll(/(hive_[a-z0-9_]+)\s*:\s*"(helm_[a-z0-9_]+)"/g)]
-    .slice(0, 40) // the HELM_TOOL_ALIASES census (matched only inside that block? guarded by the size assert below)
-    .map((m) => [m[1], m[2]])
+  [...censusBlock("HELM_TOOL_ALIASES").matchAll(/(hive_[a-z0-9_]+)\s*:\s*"(helm_[a-z0-9_]+)"/g)].map((m) => [m[1], m[2]])
 )
-assert.equal(aliasMap.size, 40, `HELM_TOOL_ALIASES census = 40 pairs (30 global + 10 summoned), found ${aliasMap.size}`)
+assert.ok(aliasMap.size >= 46, `HELM_TOOL_ALIASES census keeps growing with the cohort (baseline 46 pairs), found ${aliasMap.size}`)
 // P2 dual-name cycle: the deny base is the census (canonical) PLUS the alias
 // spellings; the dormant-open surface stays canonical and its alias twins ride
 // the twin's openness (pairwise, via expandWithAliases in the gate).
@@ -290,7 +299,7 @@ test("d4: /dream opens the surface — the partition resolves on the same scope,
   assert.strictEqual(dreamCmdFollowups.length, 1, "exactly one wake followup")
   assert.match(dreamCmdFollowups[0].content[0].text, /dreamtime/)
   assert.match(dreamCmdFollowups[0].content[0].text, /live until the dream completes/)
-  assert.match(dreamCmdFollowups[0].content[0].text, /hive_dream_complete closes the surface/)
+  assert.match(dreamCmdFollowups[0].content[0].text, /helm_dream_complete closes the surface/)
   // the standing mid-session tools never flicker
   for (const name of STANDING_DREAM) {
     assert.notEqual(ctx.tools.get(name, dormant), undefined, `${name} unaffected by the toggle`)

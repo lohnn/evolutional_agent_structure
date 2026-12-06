@@ -7,7 +7,10 @@
 // /status summon cycle — over a real cordis composition with the whole cohort
 // booted (board + dream archive + dream tools + painpoints + hivemind +
 // evolution), which is also the canvas proving the census table
-// HELM_TOOL_ALIASES describes all 30 global pairs. Old names stay untouched.
+// HELM_TOOL_ALIASES describes all 46 pairs (36 global + 10 summoned).
+// P5: the descriptions put the canonical helm_* name primary on both sides
+// of each pair, and every invocation appends one kind:"tool" telemetry line
+// keyed by the INVOKED spelling (the retirement release's data source).
 import test from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
@@ -119,15 +122,48 @@ test("alias schema-identity (30 global pairs): same parameters, SAME execute/out
   }
 })
 
-test("alias description = legacy description + the dual-name note (legacy description carries NO note)", () => {
+// P5: the canonical spelling is primary — BOTH descriptions name the
+// canonical twin and carry the retirement path; each note extends (never
+// replaces) its base description.
+test("p5 notes: canonical primary — alias note names the legacy twin, legacy note names the canonical twin", () => {
   for (const [legacy, alias] of GLOBAL_PAIRS) {
     const a = ctx.tools.get(legacy)
     const b = ctx.tools.get(alias)
-    assert.ok(b.description.startsWith(a.description), `${alias}: description extends the legacy text`)
-    assert.ok(b.description.includes(legacy), `${alias}: note names the legacy twin`)
-    assert.match(b.description, /dual-name cycle/, `${alias}: note names the cycle`)
-    assert.ok(!a.description.includes("dual-name cycle"), `${legacy}: old description untouched (no note injected)`)
+    assert.ok(a && b, `${legacy}/${alias} both resolve`)
+    assert.ok(a.description.includes(`Legacy compat alias of "${alias}"`), `${legacy}: the legacy note names the canonical twin`)
+    assert.ok(a.description.includes("canonical HELM name is primary"), `${legacy}: the legacy note states canonical primary`)
+    assert.ok(a.description.includes("P5 alias retirement"), `${legacy}: the legacy note carries the retirement path`)
+    assert.ok(b.description.includes(`Canonical HELM name for the legacy "${legacy}" spelling`), `${alias}: the canonical note names the legacy twin`)
+    assert.ok(b.description.includes("P5 alias retirement"), `${alias}: the canonical note carries the retirement path`)
   }
+})
+
+// P5 naming telemetry: the whole cohort boots against one WS, so ONE ledger
+// file proves the cross-package append (evolution's UsageLog for its own
+// registrations; board/tools/hivemind/painpoints' per-package fire-and-forget
+// writes) — every record keyed by the INVOKED spelling (exec.name).
+test("p5 telemetry: one kind:tool ledger line per invocation, keyed by the INVOKED spelling", async () => {
+  const ledger = path.join(WS, ".helm", "hive-usage.jsonl")
+  await ctx.tools.get("helm_chart_list").execute(
+    {},
+    { signal: AbortSignal.timeout(5000), name: "helm_chart_list" },
+  ) // board package's own write
+  await ctx.tools.get("helm_dream_list").execute(
+    {},
+    { signal: AbortSignal.timeout(5000), name: "helm_dream_list" },
+  ) // tools package's write
+  await ctx.tools.get("hive_signal").execute(
+    { recipient: "some-capability", type: "info", content: "p5 telemetry probe (legacy spelling)" },
+    { signal: AbortSignal.timeout(5000) },
+  ) // hivemind package, no exec.name → the registered spelling
+  const lines = fs.readFileSync(ledger, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l))
+  const toolLines = lines.filter((r) => r.kind === "tool")
+  assert.ok(toolLines.length >= 3, `three telemetry lines after three calls (got ${toolLines.length})`)
+  const tools = toolLines.map((r) => r.tool)
+  for (const expected of ["helm_chart_list", "helm_dream_list", "hive_signal"]) {
+    assert.ok(tools.includes(expected), `${expected} logged under the INVOKED spelling: ${tools.join(", ")}`)
+  }
+  for (const r of toolLines) assert.ok(r.ts, "telemetry lines carry ts")
 })
 
 test("census rule: crew/chart/bare-verb domains; hive_status NEVER aliases onto the taken helm_status", () => {
@@ -176,7 +212,8 @@ test("summon alias pair: /status scopes BOTH hive_status and its helm_crew_statu
   assert.ok(scopedOld && scopedNew, "both summon spellings scoped")
   assert.equal(scopedNew.execute, scopedOld.execute, "the SAME execute closure on the summoned pair")
   assert.deepEqual(scopedNew.parameters, scopedOld.parameters, "same parameter schema on the summoned pair")
-  assert.ok(scopedNew.description.startsWith(scopedOld.description), "alias description extends the legacy text")
+  assert.ok(scopedOld.description.includes(`Legacy compat alias of "helm_crew_status"`), "the summoned legacy def carries its compat-alias note (P5)")
+  assert.ok(scopedNew.description.includes(`Canonical HELM name for the legacy "hive_status" spelling`), "the summoned canonical note names the legacy twin (P5)")
   assert.ok(scopedNew.description.includes("hive_status"), "alias note names the legacy twin")
   assert.equal(ctx.tools.get("hive_status"), undefined, "summoned tool never global (old)")
   assert.equal(ctx.tools.get("helm_crew_status"), undefined, "summoned tool never global (alias)")

@@ -47,7 +47,7 @@ writers:
 ```
 
 **The store owns the metadata block; writers own only the body.**
-`hive_hat_write` takes the complete new body (a leading `---` block in the
+`helm_hat_write` takes the complete new body (a leading `---` block in the
 submitted text is stripped) and re-renders frontmatter fresh, so CAS can
 never desynchronise from the text. A hand edit of the file does not bump the
 revision — the store cannot detect it — so hand edits must bump `revision:`
@@ -60,7 +60,7 @@ does not exist yet"**. `writers:` keeps the last 8 stamps, newest last.
 
 ## The concurrency contract (CAS)
 
-Every read returns the revision alongside the text (`hive_hat_read` prints
+Every read returns the revision alongside the text (`helm_hat_read` prints
 `revision:` and the exact `expectedRevision:` to write against). Every write
 declares `expectedRevision` — the revision the write is based on:
 
@@ -89,16 +89,16 @@ grows:
 "hats": [ { "hat": "jarvis", "revAtDon": 2, "at": "...", "via": "self" } ]
 ```
 
-- **Dispatch-time** (`hive_dispatch hat:"jarvis, flutter"`): the initial
+- **Dispatch-time** (`helm_crew_dispatch hat:"jarvis, flutter"`): the initial
   outfit — validated in preflight (a missing hat id refuses the whole
   dispatch before anything starts, like a bad preset does), stamped into the
   registry and the durable label, and pointed to in the child's brief.
   Dispatch-time hats are the initial outfit, never a ceiling.
-- **Mid-task self-serve** (`hive_hat_don` from inside the child): records the
+- **Mid-task self-serve** (`helm_hat_don` from inside the child): records the
   worn set and the ingress revision; no respawn, same session. Donning again
   after a change notice refreshes `revAtDon` (the "ingested up to" marker)
   without reordering the set.
-- **Steered** (`hive_hat_don hat:… child:<sessionId>`): a coordinator hands a
+- **Steered** (`helm_hat_don hat:… child:<sessionId>`): a coordinator hands a
   newly-authored hat to a running child. Only the dispatching session may.
 - `via` records which of the three it was; every don is audit-logged to
   `.helm/agents/hive-children-audit.jsonl` (append-only, like the comms
@@ -132,14 +132,19 @@ for every child bound to the item and every hat it wore
 - ✓/⚠ the dream-residue journal (`.helm/dreams/raw/*.session-<id>.md`)
   exists — missing residue on an archived child is an open item;
 - children still active are listed as roster hygiene (archive them —
-  `hive_crew_archive`), not as a gate.
+  `helm_crew_archive`), not as a gate.
 
 Advisory with log: the transition is never blocked; the close reason line is
 the recorded reviewer ack.
 
 ## Tool surface
 
-| Tool | Alias | Contract |
+P5 naming (2026-12-06): the `helm_*` spelling is the CANONICAL name; the
+`hive_*` spelling is a live compat alias of the same tool until the P5 alias
+retirement (frozen → one telemetry release counts actual tool-name usage →
+legacy spelling drops).
+
+| Legacy name (compat alias) | Canonical | Contract |
 |---|---|---|
 | `hive_hat_list` | `helm_hat_list` | live wardrobe — new hats authored mid-task appear immediately; discovery is never one-shot at spawn |
 | `hive_hat_read` | `helm_hat_read` | full dossier + its revision (every read carries it) |
@@ -154,11 +159,11 @@ definition (`HELM_TOOL_ALIASES`, pinned by `test/tool-gate-sync.test.mjs`).
 ## Known limits (decisions, not oversights)
 
 - Live-poke of a notified child is not wired (see Wearer notification).
-- The dream-close path (`hive_dream_complete` → board done) does not yet
+- The dream-close path (`helm_dream_complete` → board done) does not yet
   append the advisory: the checker lives in `@hive/dsh-evolution`, whose
   import direction the tools package cannot reverse — the dream flow already
   produces residue + reviewer-visible artifacts, so the gap is only the hat
   line (follow-up: hoist the checker to a lib both can import).
 - Pre-registry children (dispatched before the registry existed) carry no
-  binding; `hive_children` marks them `untracked` and archive tools refuse
+  binding; `helm_crew_children` marks them `untracked` and archive tools refuse
   them rather than guess.

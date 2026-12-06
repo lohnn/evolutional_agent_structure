@@ -306,6 +306,15 @@ sessions that turn out to be Q&A.
 - Investigate (one spike, no commitment): whether volatile sections
   (roster, order 50) placed before static ones (doctrine, 55) hurt provider
   prompt-cache prefix hits; if so, reorder.
+- **P5 naming telemetry (landed 2026-12-06, WI-123 Phase 5)**: the same
+  ledger also carries ONE `{ ts, kind: "tool", tool: <invoked spelling> }`
+  line per model-invocation of every census-wired tool (all five hive-*
+  packages; the name comes from `exec.name`, so the dual-name compat cycle's
+  two spellings are counted separately). This is move 2 of the tool-name
+  retirement path (BOSON-VISIBILITY-AND-NAMING-PLAN.md §4): after one quiet
+  telemetry release, the ledger tells which of `hive_*` / `helm_*` the
+  models actually call, and the retirement commit drops the legacy spelling
+  where it sits below noise. Fire-and-forget like every other ledger line.
 
 ---
 

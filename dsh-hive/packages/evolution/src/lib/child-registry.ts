@@ -202,7 +202,7 @@ export function donHat(directory: string, input: DonHatInput): { ok: true; recor
       ok: false,
       message:
         `Refused: session ${input.childId} has no child-registry record — hats ride dispatch metadata ` +
-        `(children dispatched via hive_dispatch). Nothing was recorded.`,
+        `(children dispatched via helm_crew_dispatch). Nothing was recorded.`,
     }
   }
   const entry: WornHat = { hat: input.hat, revAtDon: input.revAtDon, at: new Date().toISOString(), via: input.via }

@@ -153,7 +153,7 @@ export function composePostCompactionContext(source: PostCompactionContextSource
       lines.push(`- ${d.dreamId} (pre-compaction, artifacts: ${arts}) — ${intentionExcerpt(d.intention)}`)
     }
     lines.push("")
-    lines.push('Full content is retrievable via hive_dream_query(ids:"<artifact ids>") or hive_dream_rank.')
+    lines.push('Full content is retrievable via helm_dream_query(ids:"<artifact ids>") or helm_dream_rank.')
   }
   return lines.join("\n")
 }

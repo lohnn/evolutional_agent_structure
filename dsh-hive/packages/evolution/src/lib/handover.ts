@@ -107,14 +107,14 @@ export function handoverChecklist(directory: string, wi: string): HandoverCheck 
     if (residue) {
       lines.push(`✓ ${head}: dream residue journal present`)
     } else if (child.state === "archived") {
-      open_(`⚠ ${head}: no dream-residue journal found for this child's session — write it (hive_dream_residue) before retire`)
+      open_(`⚠ ${head}: no dream-residue journal found for this child's session — write it (helm_dream_residue) before retire`)
     } else {
       lines.push(`— ${head}: no residue yet (still active — expected if the work continues)`)
     }
   }
   const stillActive = active.length
   if (stillActive > 0) {
-    lines.push(`— ${stillActive} child(ren) of ${wi} still active on the roster — archive each with hive_crew_archive when its part is done (roster hygiene, not a gate)`)
+    lines.push(`— ${stillActive} child(ren) of ${wi} still active on the roster — archive each with helm_crew_archive when its part is done (roster hygiene, not a gate)`)
   }
   lines.push(`— reviewer ack: not machine-checkable — the close/release reason line is the recorded ack (advisory gate, per spec)`)
   return { wi, lines, open }

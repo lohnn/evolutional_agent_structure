@@ -263,9 +263,9 @@ function checkImpossible(status: StatusFilter, owner: OwnerFilter): Refusal | nu
         `  • To HUNT invariant violations: a schema invariant constrains what is LEGAL, never what is STORED. ` +
         `Illegal states DO reach disk — WI-065 was written in precisely this state — so this filter is refused ` +
         `for asking an unanswerable question, NOT because the state cannot exist. You do not need a filter to ` +
-        `find them: EVERY hive_board_list call already checks, counts violations in its header line, and marks ` +
+        `find them: EVERY helm_chart_list call already checks, counts violations in its header line, and marks ` +
         `each violating row "⚠" with the invariant it breaks. Run status="all" (widest net, done items included) ` +
-        `and read the header. hive_board_read shows the same per named item.`
+        `and read the header. helm_chart_read shows the same per named item.`
     )
   }
   if ((status === "backlog" || status === "todo") && owner === "owned") {
@@ -426,7 +426,7 @@ export function listBoard(items: WorkItem[], opts: ListOptions = {}): ListResult
   lines.push("")
   lines.push(
     `Bodies are never included here — "body" is the spec's SIZE, so you can predict what reading it costs. ` +
-      `Full specs: hive_board_read(ids: "WI-012,WI-031"). Free-text across ALL statuses: hive_board_search(query: "…").`
+      `Full specs: helm_chart_read(ids: "WI-012,WI-031"). Free-text across ALL statuses: helm_chart_search(query: "…").`
   )
   return { ok: true, text: lines.join("\n"), matched, total: items.length, shown: shown.length }
 }
@@ -512,7 +512,7 @@ export function searchBoard(
     return refuse(
       `Refused (EMPTY_QUERY): query is required — free text describing what you are looking for, ` +
         `e.g. "push notification opt-out" or "duplicate detection on the board". ` +
-        `To enumerate rather than search, use hive_board_list.`
+        `To enumerate rather than search, use helm_chart_list.`
     )
   }
   const k = checkInt("k", opts.k, 1, MAX_K, DEFAULT_K)
@@ -523,7 +523,7 @@ export function searchBoard(
     return refuse(
       `Refused (NO_USABLE_TOKENS): "${query}" contains no token of 3+ characters, so nothing can be scored. ` +
         `Tokenisation lowercases, strips punctuation and drops 1–2 character words — which means short but real ` +
-        `terms (db, id, ui, os) vanish too. Add a longer word, or use hive_board_list to enumerate instead.`
+        `terms (db, id, ui, os) vanish too. Add a longer word, or use helm_chart_list to enumerate instead.`
     )
   }
 
@@ -548,7 +548,7 @@ export function searchBoard(
     lines.push(`  Tokens used: ${[...queryTokens].join(", ")}`)
     lines.push(
       `  This is a real empty result, not a filtered one: nothing on the board shares a word with that query. ` +
-        `Try fewer or more common words, or hive_board_list to see what exists.`
+        `Try fewer or more common words, or helm_chart_list to see what exists.`
     )
     return { ok: true, text: lines.join("\n"), hits, scored: 0, total: items.length }
   }
@@ -566,7 +566,7 @@ export function searchBoard(
     lines.push(`         ${h.excerpt}`)
   }
   lines.push("")
-  lines.push(`Full spec of anything above: hive_board_read(ids: "${hits[0]!.id}").`)
+  lines.push(`Full spec of anything above: helm_chart_read(ids: "${hits[0]!.id}").`)
   return { ok: true, text: lines.join("\n"), hits, scored: scoredAll.length, total: items.length }
 }
 
@@ -709,7 +709,7 @@ export function readItems(
   if (requested.length === 0) {
     return refuse(
       `Refused (NO_IDS): ids is required — this tool fetches NAMED items, e.g. ids: "WI-012,WI-031". ` +
-        `To discover ids first use hive_board_list (index) or hive_board_search (free text).`
+        `To discover ids first use helm_chart_list (index) or helm_chart_search (free text).`
     )
   }
 
@@ -775,7 +775,7 @@ export function readItems(
   if (missing.length > 0) {
     head.push(
       `⚠ Not found on the board: ${missing.join(", ")} — no such item file. ` +
-        `(Ids are never silently dropped; check hive_board_list.)`
+        `(Ids are never silently dropped; check helm_chart_list.)`
     )
   }
   if (deferred.length > 0) {
@@ -838,8 +838,8 @@ export function formatNearest(nearest: NearestItem[]): string {
     lines.push(`  ${n.score.toFixed(2)}  ${pad(n.id, 7)}${pad(n.status, 13)}${n.title}`)
   }
   lines.push(
-    `  (There is no delete path. If one of these IS the same work, resolve it with hive_board_respec/retitle ` +
-      `or by closing one — and read it first with hive_board_read.)`
+    `  (There is no delete path. If one of these IS the same work, resolve it with helm_chart_respec/retitle ` +
+      `or by closing one — and read it first with helm_chart_read.)`
   )
   return lines.join("\n")
 }
