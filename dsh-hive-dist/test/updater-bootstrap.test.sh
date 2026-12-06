@@ -65,13 +65,13 @@ DSH_HIVE_RAW="https://example.test/evolutional_agent_structure" \
 
 archives=(
   hive-dsh-agents-0.0.11.tgz
-  hive-dsh-board-0.1.18.tgz
+  hive-dsh-board-0.1.19.tgz
   hive-dsh-dream-archive-0.0.6.tgz
-  hive-dsh-evolution-0.0.16.tgz
-  hive-dsh-helm-0.0.8.tgz
+  hive-dsh-evolution-0.0.17.tgz
+  hive-dsh-helm-0.0.9.tgz
   hive-dsh-hivemind-0.0.7.tgz
   hive-dsh-painpoints-0.0.7.tgz
-  hive-dsh-tools-0.0.8.tgz
+  hive-dsh-tools-0.0.9.tgz
   dsh-berget-refresh-0.1.6.tgz
   dsh-berget-usage-0.2.3.tgz
   dsh-provider-usage-0.1.4.tgz
