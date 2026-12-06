@@ -329,13 +329,14 @@ test("p2: per-package alias tables == the 26 global pairs they register (parked 
   // census map inside registerLifecycleTool (never global, never denied).
   const summonedInTables = [...tables.keys()].filter((n) => summoned.has(n))
   assert.deepEqual(summonedInTables, [], "summoned pairs must not appear in package alias tables")
-  // The tables must cover exactly the global pairs they own (26 of the 36
-  // global registrations — evolution's own 10 live in the census map).
+  // The tables must cover exactly the global pairs they own (26 of the 40 +
+  // WI-123's 3 peer pairs — evolution's own 13 live in the census map).
   const tableKeys = new Set(tables.keys())
   const expectedKeys = [...global].filter((n) => !([
     "hive_dispatch", "hive_send", "hive_children", "hive_doctrine",
     "hive_hat_list", "hive_hat_read", "hive_hat_write", "hive_hat_don",
     "hive_crew_archive", "hive_crew_restore",
+    "hive_peer_spawn", "hive_peer_message", "hive_peers",
   ].includes(n)))
   const missing = expectedKeys.filter((n) => !tableKeys.has(n))
   const phantom = [...tableKeys].filter((n) => !global.has(n))

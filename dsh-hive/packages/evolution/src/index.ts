@@ -82,6 +82,7 @@ import {
 } from "./lib/hats.js"
 import {
   readChildrenLedger,
+  writeChildrenLedger,
   registerChild,
   donHat,
   archiveChild,
@@ -90,6 +91,11 @@ import {
   activeWearersOf,
   normaliseWiId,
   updateChild,
+  peerByKey,
+  allPeers,
+  registerPeer,
+  appendPeerMailAudit,
+  normaliseMailName,
   type ChildRecord,
 } from "./lib/child-registry.js"
 import { handoverChecklist, formatHandoverAdvisory } from "./lib/handover.js"
@@ -101,6 +107,9 @@ import { handoverChecklist, formatHandoverAdvisory } from "./lib/handover.js"
 // no runtime dsh specifier appears in this module.
 import { isRolePreset } from "@hive/dsh-helm/roles"
 import type {} from "@deepseek-ai/dsh-agent-preset-registry"
+// The hivemind/message event face (the peer-mail wake listener types against
+// it) — type-only: the runtime service is read through optionalService.
+import type {} from "@hive/dsh-hivemind"
 import {
   resolveModelRoute,
   readPresetModelSpec,
@@ -293,6 +302,14 @@ export const HIVE_TOOL_NAMES = [
   "hive_hat_don",
   "hive_crew_archive",
   "hive_crew_restore",
+  // WI-123 Phase 1+2 — peer bosuns (top-level sessions) + durable peer mail.
+  // All three stay on the deny side of the dormant gate (spawn/message are
+  // STATION moves like dispatch; the address-book read mirrors hive_children,
+  // which also stays masked while dormant — the dormant floor is the board's
+  // discovery/authoring half only).
+  "hive_peer_spawn",
+  "hive_peer_message",
+  "hive_peers",
 ] as const
 
 /**
@@ -456,6 +473,13 @@ export const HELM_TOOL_ALIASES: Readonly<Record<string, string>> = {
   hive_send: "helm_crew_send",
   hive_children: "helm_crew_children",
   hive_doctrine: "helm_doctrine",
+  // WI-123 Phase 1+2 — the PEER address book ("peer" joins the domain-word
+  // table as its own family: chart/comms/crew/hat/dream/note/peer). The
+  // station moves (spawn/message) and the roster read keep symmetric
+  // bare-verb twins, exactly like the crew family above.
+  hive_peer_spawn: "helm_peer_spawn",
+  hive_peer_message: "helm_peer_message",
+  hive_peers: "helm_peers",
   // WI-122 — hats + child lifecycle (the same crew/hat family; the top-level
   // helm_hat_* slot was unclaimed — helm_dispatch/status/prompt/collect/resume/
   // cancel are the reserved bare-verb orchestrators, hats/crew-verbs are not).
@@ -1099,6 +1123,132 @@ export class Evolution extends Service {
           error: err instanceof Error ? err.message : String(err),
         })
       }
+      return undefined
+    })
+
+    // ── WI-123 Phase 2 — peer mail wake (the hivemind → session bridge) ──────
+    // ONE mechanism carries BOTH directions of Helmsman↔peer messaging:
+    // boss → peer (helm_peer_message) and peer → boss (hive_signal to the
+    // boss's row address). A mail addressed to a PEER-address-book row is
+    // admitted into that row's TOP-LEVEL session — resident: `followup` on
+    // the live agent; cold (process restarted, peer not resident): persisted
+    // `agents.resume` + `followup`, PLUS a drain of the row's still-pending
+    // mailbox (a restart can leave several queued mails no live listener
+    // ever saw). Acceptance flips the mailbox file to `delivered`; a failure
+    // leaves it `pending` (the durable queue stays and the next wake /
+    // hive_listen picks it up). Children are deliberately untouched — their
+    // channel is the subagent runtime (hive_send).
+    //
+    // The wake message reuses dsh's existing cross-agent relay producer
+    // (`{ kind: "agent-message", form: "relay", senderSessionId }` — the same
+    // source the subagent runtime's sendMessage writes), so the session log,
+    // projections, and the GUI render it with zero new persistence surface.
+    ctx.on("hivemind/message", (msg, filename): undefined => {
+      const row = peerByKey(this.directory, msg.recipient)
+      if (row === undefined || row.kind !== "peer") return
+      const agents = optionalService<{
+        get(id: string): { followup: (m: unknown) => void; status?: string } | undefined
+        resume(options: { resumeSessionId: string; setup?: (agentCtx: unknown) => Promise<unknown> }): Promise<{ agent: { followup: (m: unknown) => void } }>
+      }>(this.ctx, "agents")
+      const horn = optionalService<{
+        read(capabilityName: string, groupId?: string): Array<{ file: string; msg: unknown }>
+        markDelivered(recipient: string, file: string): boolean
+      }>(this.ctx, "hivemind")
+      if (agents === undefined) return // queued — no agents service in this composition
+      const admit = async (): Promise<number> => {
+        let agent = agents.get(row.childId)
+        if (agent !== undefined) {
+          // Resident single-mail admit (the normal live path).
+          admitOne(agent, msg, filename)
+          return 1
+        }
+        // Cold peer: resume the persisted session (mounting its recorded
+        // preset, mirroring the ApiSession resume path) and drain the whole
+        // still-pending mailbox in dispatch order — the resume itself is the
+        // turn-start mechanism, and every queued mail rides the same wake.
+        const presets = optionalService<{ mount(ctx: unknown, id: string): Promise<unknown> }>(this.ctx, "agentPresets")
+        const setup =
+          presets && row.preset
+            ? async (agentCtx: unknown) => {
+                await presets.mount(agentCtx, String(row.preset))
+              }
+            : undefined
+        const handle = await agents.resume({ resumeSessionId: row.childId, ...(setup ? { setup } : {}) })
+        agent = handle.agent
+        return admitMailbox(horn, agent, row.mail ?? row.childId, msg, filename)
+      }
+      const admitOne = (
+        agent: { followup: (m: unknown) => void },
+        mail: { sender: string; type: string; content: string },
+        file: string,
+      ): void => {
+        const senderSession = peerByKey(this.directory, mail.sender)?.childId
+        const header = `[HELM peer mail from \`${mail.sender}\`${senderSession ? ` (${senderSession})` : ""} · ${mail.type}]`
+        agent.followup(
+          createMessage({
+            role: "user",
+            content: [{ type: "text", text: `${header}\n\n${mail.content}` }],
+            // The subagent relay producer — persistence-catalog'd, GUI-native.
+            source: {
+              kind: "agent-message",
+              senderSessionId: senderSession ?? "unknown",
+              form: "relay",
+            } as unknown as { kind: "user" },
+          })
+        )
+        horn?.markDelivered(String(row.mail ?? row.childId), file)
+      }
+      /** Drain a cold row's pending mailbox: oldest first, plus the triggering mail. */
+      const admitMailbox = (
+        box: { read(capabilityName: string): Array<{ file: string; msg: unknown }>; markDelivered(recipient: string, file: string): boolean } | undefined,
+        agent: { followup: (m: unknown) => void },
+        recipient: string,
+        trigger: { sender: string; type: string; content: string },
+        triggerFile: string,
+      ): number => {
+        let admitted = 0
+        const seen = new Set<string>()
+        if (box) {
+          for (const entry of box.read(recipient)) {
+            const m = entry.msg as { sender?: string; type?: string; content?: string }
+            if (typeof m?.content !== "string" || m.content === "") continue
+            admitOne(agent, { sender: String(m.sender ?? "unknown"), type: String(m.type ?? "info"), content: m.content }, entry.file)
+            seen.add(entry.file)
+            admitted++
+          }
+        }
+        if (!seen.has(triggerFile)) {
+          admitOne(agent, trigger, triggerFile)
+          admitted++
+        }
+        return admitted
+      }
+      void admit()
+        .then((admitted) => {
+          appendPeerMailAudit(this.directory, {
+            sessionId: row.childId,
+            by: "hivemind/message",
+            mailFrom: msg.sender,
+            delivered: admitted > 0,
+            file: filename,
+          })
+          ctx.logger.debug?.("[evolution] peer mail admitted", {
+            peer: row.childId,
+            mail: row.mail,
+            from: msg.sender,
+            admitted,
+          })
+        })
+        .catch((err) => {
+          // Contained: the mail file stays pending (queued), the peer's next
+          // live wake or hive_listen picks it up. Never break the emitter.
+          ctx.logger.warn?.("[evolution] peer mail admission failed — staying queued", {
+            peer: row.childId,
+            mail: row.mail,
+            file: filename,
+            error: err instanceof Error ? err.message : String(err),
+          })
+        })
       return undefined
     })
 
@@ -2484,6 +2634,471 @@ export class Evolution extends Service {
         })
       )
       return () => { send(); childrenTool }
+    })
+
+    // ── WI-123 Phase 1+2 — PEER bosuns: top-level session spawn + durable mail ─
+    // The peer leg of the bosun topology: `hive_peer_spawn` creates an
+    // INDEPENDENT TOP-LEVEL DSH session (ctx.agents.create — the same
+    // programmatic-root-session chain dsh's own webhook path uses, session
+    // reference: dsh-webhook lib/types/session.js createWebhookSession) bound
+    // to an agent preset, and registers it in the crew address book with a
+    // hivemind mailbox identity. `hive_peer_message` sends durable peer mail;
+    // the `hivemind/message` listener (registered in the constructor below)
+    // admits mail addressed to a PEER row into that row's session — live via
+    // followup on the resident agent, cold via agents.resume + followup — so
+    // reports arrive at a coordinator as an ordinary turn, never a poll.
+    //
+    // WHY NOT hive_dispatch: the subagent runtime is TREE-scoped by design
+    // (SubagentManager.rootOf/sendMessage — children share the dispatching
+    // root's tree; a child-of-child can never become a root). Peer spawn
+    // deliberately leaves that runtime: no parentSession in the created
+    // session's meta ⇒ delegationDepth stays 0, the session appears in the
+    // dsh session list as an ordinary top-level conversation the operator can
+    // open and chat in directly, and the awaken/bind gates treat it as a
+    // top-level station.
+    //
+    // OWNERSHIP: create/resume are called on THIS service's context, so the
+    // AgentHandles are held by the evolution service scope (process lifetime),
+    // never disposed by the tool — the peer session persists on disk through
+    // restarts and the registry row is its address. A peer is NOT disposed on
+    // archive: archive flips the ledger row exactly like children (WI-122).
+    ctx.effect(() => {
+      // The hivemind face peer mail needs (optional: without the mailbox
+      // service there is no durable queue, so message refuses loud — a wake
+      // with no file behind it would be process-local pretending to be mail).
+      interface HivemindMailLike {
+        send: (
+          sender: string,
+          recipient: string,
+          type: "question" | "info" | "result" | "request",
+          content: string,
+          groupId?: string,
+        ) => { filename: string; delivered: boolean }
+        markDelivered: (recipient: string, file: string) => boolean
+      }
+
+      /** The caller's session id + its address-book mail identity (row first, session id fallback). */
+      const callerIdentity = (callerSessionId: string): string => {
+        const row = peerByKey(this.directory, callerSessionId)
+        return row?.mail ?? callerSessionId
+      }
+
+      /** The dsh `Agent` runtime face peer mail needs — structural, W-044-safe. */
+      interface AgentsLike {
+        get(id: string): { followup: (m: unknown) => void; status?: string } | undefined
+        resume(options: {
+          resumeSessionId: string
+          setup?: (agentCtx: unknown, agent: unknown) => unknown
+        }): Promise<{ agent: { followup: (m: unknown) => void } }>
+      }
+      interface AgentsCreateLike extends AgentsLike {
+        create(options: {
+          sessionId: string
+          meta: { cwd: string; agentPreset?: string }
+          agentOptions?: Record<string, unknown>
+          setup?: (agentCtx: unknown) => Promise<unknown>
+        }): Promise<{ agent: { id: string; session: unknown; followup: (m: unknown) => void } }>
+      }
+      interface PresetsLike {
+        resolve(id: string): Promise<unknown>
+        mount(ctx: unknown, id: string): Promise<unknown>
+      }
+      interface WorkspaceRegistryLike {
+        create(path: string): Promise<{ path: string; attachSession(id: string): Promise<void> }>
+      }
+      interface SessionTitleLike {
+        rename(session: unknown, title: string): void
+      }
+
+      const topCallerSession = (exec: { agent?: unknown }): string | undefined => {
+        const agent = exec.agent as { session?: { id?: unknown; header?: { delegationDepth?: unknown } }; id?: unknown } | undefined
+        const sessionId = agent ? String(agent.session?.id ?? agent.id ?? "") : ""
+        if (!sessionId) return undefined
+        const depth = agent?.session?.header?.delegationDepth
+        if (typeof depth === "number" && depth > 0) return undefined
+        return sessionId
+      }
+
+      // ── hive_peer_spawn ────────────────────────────────────────────────────
+      const spawnTool = registerWithHelmAlias(
+        ctx.tools,
+        this.usageLog,
+        defineTool({
+          name: "hive_peer_spawn",
+          description:
+            "Spawn a PEER bosun: an independent TOP-LEVEL DSH session (not a child of this one — it appears in the session list as its own conversation the operator can open and chat with directly), bound to an agent preset, with its own hivemind mailbox identity. " +
+            "Returns the new session id (addressable by mail name or session id), registers it in the peer address book, and starts its first turn on the task brief. " +
+            "Message it with helm_peer_message; it reports back through the hivemind mailbox, which is delivered into your session as a turn automatically. " +
+            "Spawn on task start, archive when done (helm_crew_archive works on peer rows) — bosuns are 1:1 with tasks, peers included.",
+          parameters: {
+            brief: {
+              type: "string",
+              required: true,
+              description:
+                "The task brief — the peer's first-turn task. Full scope, constraints, acceptance criteria, current state, user decisions (the same discipline as a hive_dispatch prompt).",
+            },
+            name: {
+              type: "string",
+              required: true,
+              description:
+                "The peer's mailbox identity — lowercase letters, digits, dashes (e.g. 'wi123-bosun'). This is its durable routing address: the address book maps mail ↔ session, and mail to it (hive_signal or helm_peer_message) is delivered into its session automatically.",
+            },
+            preset: {
+              type: "string",
+              description: 'Agent preset the peer is composed with (default "bosun" — the HELM role preset when the deployment composes the role roster). Resolved against the preset roster; unknown ids refuse the whole spawn.',
+            },
+            model: {
+              type: "string",
+              description:
+                'Optional model route, as "<provider>/<model-id>" (model ids may contain slashes) or a bare "<model-id>" on the session\'s own provider. Omit to inherit.',
+            },
+            wi: {
+              type: "string",
+              description: 'Optional board work item binding, e.g. "WI-123" (case/zero-padding forgiven). Rides the registry row AND the session label.',
+            },
+            hat: {
+              type: "string",
+              description: 'Optional initial hat outfit, comma-separated hat ids ("jarvis, flutter"). Each must exist in the wardrobe (hive_hat_list); a missing id refuses the whole spawn. The brief carries the outfit block.',
+            },
+            label: {
+              type: "string",
+              description: "Human-readable session label (the dsh session title). Default: derived from name + wi.",
+            },
+            coordinator_mail: {
+              type: "string",
+              description: "This session's own mailbox identity (default \"helmsman\") — the address the peer reports back to. Registered the first time you spawn (durable, one row per session).",
+            },
+          },
+          execute: async (args, exec) => {
+            const callerSessionId = topCallerSession(exec)
+            if (!callerSessionId) {
+              throw new Error(
+                "helm_peer_spawn is a TOP-LEVEL station move: a delegated child (delegationDepth > 0) cannot spawn peers — route it through your coordinator, who owns the peer topology."
+              )
+            }
+            const brief = String(args.brief ?? "").trim()
+            if (!brief) throw new Error("helm_peer_spawn: empty brief — say what the peer's task is (the brief is its first turn)")
+            const mail = normaliseMailName(String(args.name ?? ""))
+            if (!mail) {
+              throw new Error(
+                "helm_peer_spawn: empty/illegal name — the mail identity is lowercase letters, digits, dashes (e.g. 'wi123-bosun'). Nothing was spawned."
+              )
+            }
+
+            // ── Services (fail-closed preflight — nothing is created on a miss) ──
+            const agents = optionalService<AgentsCreateLike>(this.ctx, "agents")
+            if (!agents || typeof agents.create !== "function") {
+              throw new Error(
+                "helm_peer_spawn: the dsh agents service is unavailable in this composition — peer spawn creates top-level sessions through ctx.agents and cannot degrade to child dispatch. (Boot the dsh-base composition.)"
+              )
+            }
+            const presets = optionalService<PresetsLike>(this.ctx, "agentPresets")
+            const presetId = args.preset !== undefined && String(args.preset).trim() !== "" ? String(args.preset).trim() : "bosun"
+            if (presets) {
+              try {
+                await presets.resolve(presetId)
+              } catch (err) {
+                throw new Error(
+                  `helm_peer_spawn: preset "${presetId}" failed roster preflight: ${err instanceof Error ? err.message : String(err)} — NOTHING was spawned. Pass a preset the deployment composes ("bosun", "helmsman", a capability id, or the default preset id).`
+                )
+              }
+            }
+
+            // ── WI binding + hat outfit preflight (dispatch-identical discipline) ──
+            let wiMeta: string | undefined
+            if (args.wi !== undefined && String(args.wi).trim() !== "") {
+              wiMeta = normaliseWiId(String(args.wi))
+              if (wiMeta === undefined) {
+                throw new Error(
+                  `helm_peer_spawn: invalid wi "${String(args.wi)}" — pass a board work item id like "WI-123" (case and zero-padding forgiven). Nothing was spawned.`
+                )
+              }
+            }
+            let hatSlugs: string[] = []
+            if (args.hat !== undefined && String(args.hat).trim() !== "") {
+              hatSlugs = [...new Set(String(args.hat).split(",").map((h) => normaliseHatId(h)).filter((h) => h !== ""))]
+              const bad = hatSlugs.find((h) => !isHatId(h))
+              if (bad !== undefined) {
+                throw new Error(
+                  `helm_peer_spawn: invalid hat id "${bad}" — hat ids are lowercase letters, digits, dashes (1-64 chars). Nothing was spawned.`
+                )
+              }
+            }
+            const resolvedHats = hatSlugs.map((h) => {
+              const read = readHat(this.directory, h)
+              if (!read) {
+                throw new Error(
+                  `helm_peer_spawn: hat "${h}" is not in the wardrobe — NOTHING was spawned. Run hive_hat_list for the current wardrobe ` +
+                    `(a hat your peer needs and nobody authored yet is its handover delta, not a spawn blocker).`
+                )
+              }
+              return { id: h, title: read.title, revision: read.revision }
+            })
+
+            // ── Address book: the caller's station row + the peer row ──
+            // The spawner self-registers (the Helmsman IS a peer row — mail to
+            // its address is what later delivers reports into this session).
+            const coordinatorMailRow = peerByKey(this.directory, callerSessionId)
+            const coordinatorMail =
+              args.coordinator_mail !== undefined && String(args.coordinator_mail).trim() !== ""
+                ? normaliseMailName(String(args.coordinator_mail))
+                : (coordinatorMailRow?.mail ?? "helmsman")
+            const spawnerRes = registerPeer(this.directory, {
+              sessionId: callerSessionId,
+              mail: coordinatorMail,
+            })
+            if (!spawnerRes.ok) throw new Error(`helm_peer_spawn: ${spawnerRes.message}`)
+            // Mint the session id first so the mail-taken check (and the
+            // post-creation ledger row) bind the SAME identity; the session
+            // itself is created further down, after every earlier preflight.
+            const peerSessionId = `peer-${randomUUID()}`
+            const peerRes = registerPeer(this.directory, {
+              sessionId: peerSessionId,
+              mail,
+              parentSessionId: callerSessionId,
+              ...(wiMeta !== undefined ? { wi: wiMeta } : {}),
+              ...(resolvedHats.length > 0
+                ? { hatRevs: Object.fromEntries(resolvedHats.map((h) => [h.id, h.revision])) }
+                : {}),
+            })
+            if (!peerRes.ok) throw new Error(`helm_peer_spawn: ${peerRes.message}`)
+
+            // ── The model route (D1 discipline: explicit call arg, else inherit) ──
+            if (args.model !== undefined && String(args.model).trim() === "") {
+              throw new Error(`helm_peer_spawn: empty model override — pass "<provider>/<model-id>" or a bare "<model-id>"`)
+            }
+            const route = resolveModelRoute({
+              capabilityId: `peer/${mail}`,
+              callModel: args.model ? String(args.model) : undefined,
+              table: this.modelRoutes,
+            })
+            const agentOptions = route
+              ? route.provider !== undefined
+                ? { provider: route.provider, model: route.model }
+                : { model: route.model }
+              : undefined
+            const routeLabel = route ? `${route.provider ? `${route.provider}/` : ""}${route.model} (${route.source})` : "inherit"
+            this.ctx.logger.info?.(`[model] peer/${mail}: ${routeLabel}`)
+
+            const label =
+              args.label !== undefined && String(args.label).trim() !== ""
+                ? String(args.label).trim()
+                : `peer/${mail}${wiMeta !== undefined ? ` · ${wiMeta}` : ""}`
+
+            let createdHandle: { agent: { id: string; session: unknown; followup: (m: unknown) => void } }
+            try {
+              createdHandle = await agents.create({
+                sessionId: peerSessionId,
+                meta: { cwd: this.directory, ...(presets ? { agentPreset: presetId } : {}) },
+                ...(agentOptions ? { agentOptions } : {}),
+                ...(presets
+                  ? {
+                      setup: async (agentCtx: unknown) => {
+                        await presets.mount(agentCtx, presetId)
+                      },
+                    }
+                  : {}),
+              })
+            } catch (err) {
+              // Roll the just-minted ledger row back, or the mail name would
+              // stay taken by a session that never existed.
+              const ledger = readChildrenLedger(this.directory)
+              if (ledger.children[peerSessionId]?.kind === "peer") {
+                delete ledger.children[peerSessionId]
+                writeChildrenLedger(this.directory, ledger)
+              }
+              throw new Error(`helm_peer_spawn: session creation failed — ${err instanceof Error ? err.message : String(err)}. Nothing was spawned (the ledger row rolled back; the mail name is free again).`)
+            }
+
+            // Workspace listing + title: best-effort polish, never load-bearing.
+            const workspaces = optionalService<WorkspaceRegistryLike>(this.ctx, "workspaceRegistry")
+            if (workspaces) {
+              try {
+                const ws = await workspaces.create(this.directory)
+                await ws.attachSession(peerSessionId)
+              } catch (err) {
+                this.ctx.logger.warn?.("[evolution] peer workspace attach failed (session still live)", {
+                  peerSessionId,
+                  error: String(err),
+                })
+              }
+            }
+            const titles = optionalService<SessionTitleLike>(this.ctx, "sessionTitle")
+            if (titles) {
+              try {
+                titles.rename((createdHandle.agent as { session: unknown }).session, label)
+              } catch {
+                // unpinned title is cosmetic
+              }
+            }
+
+            // The label rides the ledger row (helm_peers renders it; the dsh
+            // session title above is the operator-facing copy of the same).
+            updateChild(this.directory, peerSessionId, (p) => ({ ...p, label }))
+
+            // ── First turn: identity block + brief (+ hat outfit) ─────────────
+            // Rides the session log as the first user message — it survives
+            // restarts and compaction, exactly like a dispatched child's brief.
+            const identity = [
+              `You are \`${mail}\`, a peer bosun: an independent top-level DSH session spawned by the HELM Helmsman (session ${callerSessionId}).`,
+              `You do the task below end-to-end, using your own composition (preset "${presetId}") — work directly, verify at real seams, keep increments small.`,
+              `Your coordinator's mailbox: \`${coordinatorMail}\`. Report progress, questions, and the final result with hive_signal(recipient: "${coordinatorMail}", ...) — mail to that address is delivered into the Helmsman's session as a turn automatically (and you will receive replies the same way). You do NOT poll and are not polled.`,
+              wiMeta !== undefined ? `You are bound to board work item ${wiMeta}.` : "",
+              resolvedHats.length > 0 ? composeHatOutfitBlock(resolvedHats) : "",
+            ]
+              .filter(Boolean)
+              .join("\n\n")
+            createdHandle.agent.followup(
+              createMessage({
+                role: "user",
+                content: [{ type: "text", text: `${identity}\n\n---\n\n# Task\n\n${brief}` }],
+                source: { kind: "user" },
+              })
+            )
+
+            this.usageLog.append({
+              kind: "peer-spawn",
+              peer: peerSessionId,
+              mail,
+              preset: presetId,
+              parent: callerSessionId,
+              model: agentOptions?.model ?? null,
+              routeSource: route?.source ?? "inherit",
+            })
+
+            return (
+              `Peer spawned: \`${mail}\` — top-level session ${peerSessionId} (preset ${presetId}${presets ? "" : ", preset service absent — composed default"}).` +
+              (route ? ` Model route: ${routeLabel}.` : " Model route: inherit.") +
+              (wiMeta !== undefined ? ` Task binding: ${wiMeta}.` : "") +
+              (resolvedHats.length > 0 ? ` Hats: ${resolvedHats.map((h) => `${h.id}@${h.revision}`).join(", ")}.` : "") +
+              ` First turn started on the brief. Its turn activity lands in the dsh session list under "${label}".` +
+              ` Mail it with helm_peer_message(peer: "${mail}", ...) — reports reach you automatically via the mailbox; helm_peers lists the peer address book.`
+            )
+          },
+          output: TEXT_OUT,
+        })
+      )
+
+      // ── hive_peer_message ───────────────────────────────────────────────────
+      const messageTool = registerWithHelmAlias(
+        ctx.tools,
+        this.usageLog,
+        defineTool({
+          name: "hive_peer_message",
+          description:
+            "Send durable mail to a PEER session (any top-level session in the peer address book — spawn it with helm_peer_spawn, or list with helm_peers). " +
+            "The message is written to the hivemind mailbox FIRST (survives restarts), then delivered into the peer's session: live or cold, an idle peer's TURN STARTS with your message. " +
+            "Use for task briefs, steering, answers, and close-out instructions. The peer replies through the same mailbox — delivered into your session automatically.",
+          parameters: {
+            peer: {
+              type: "string",
+              required: true,
+              description: "The peer's mail identity (e.g. 'wi123-bosun'), its top-level session id, or 'peer/<mail>'. helm_peers lists both.",
+            },
+            message: {
+              type: "string",
+              required: true,
+              description: "The message body — what the peer should do with this turn.",
+            },
+            type: {
+              type: "string",
+              description: 'Mail type: "info" (default) | "question" | "result" | "request".',
+            },
+          },
+          execute: async (args, exec) => {
+            const callerSessionId = topCallerSession(exec)
+            if (!callerSessionId) {
+              throw new Error("helm_peer_message is a station surface: delegated children route through their coordinator.")
+            }
+            const peerQuery = String(args.peer ?? "").trim()
+            if (!peerQuery) throw new Error("helm_peer_message: empty peer — pass a mail name (helm_peers lists them) or a peer session id")
+            const message = String(args.message ?? "").trim()
+            if (!message) throw new Error("helm_peer_message: empty message — say what the peer should do with what it has")
+            const row = peerByKey(this.directory, peerQuery)
+            if (!row) {
+              throw new Error(
+                `helm_peer_message: no peer row matches "${peerQuery}" — spawn it with helm_peer_spawn (or check helm_peers). ` +
+                  `Subagent children are steered with hive_send, not this.`
+              )
+            }
+            const mailType = args.type === undefined ? "info" : (String(args.type) as "info" | "question" | "result" | "request")
+            if (!["info", "question", "result", "request"].includes(mailType)) {
+              throw new Error(`helm_peer_message: invalid type "${mailType}" — use info (default), question, result, or request.`)
+            }
+            const horn = optionalService<HivemindMailLike>(this.ctx, "hivemind")
+            if (!horn) {
+              throw new Error(
+                "helm_peer_message: no hivemind service in this composition — peer mail has no durable queue, so there is nothing honest to send. " +
+                  "(The mailbox plugin composes in the standard profile.)"
+              )
+            }
+            const sender = callerIdentity(callerSessionId)
+            const { filename, delivered } = horn.send(sender, row.mail ?? row.childId, mailType, message)
+            // The wake itself is the hivemind/message listener (constructor):
+            // it resolved this row, admitted the message into the peer's
+            // session, and marked the file delivered when accepted. `delivered`
+            // here is exactly that handshake's outcome.
+            appendPeerMailAudit(this.directory, {
+              sessionId: row.childId,
+              by: callerSessionId,
+              mailFrom: sender,
+              delivered,
+              file: filename,
+            })
+            this.usageLog.append({ kind: "peer-mail", peer: row.childId, mail: row.mail ?? row.childId, delivered, mailType })
+            return delivered
+              ? `Delivered live to \`${row.mail ?? row.childId}\` (${row.childId}) — mail ${filename}. An idle peer's turn starts with this message now; a running one sees it after its current step.`
+              : `Queued durably for \`${row.mail ?? row.childId}\` (${row.childId}) — mail ${filename} stays pending in its mailbox and is delivered on its next admit or live wake (restart-safe by construction).`
+          },
+          output: TEXT_OUT,
+        })
+      )
+
+      // ── hive_peers ──────────────────────────────────────────────────────────
+      const peersTool = registerWithHelmAlias(
+        ctx.tools,
+        this.usageLog,
+        defineTool({
+          name: "hive_peers",
+          description:
+            "List the PEER address book — every top-level bosun peer session this workspace tracks, with its mail identity, session id, preset, WI binding, worn hats, and lifecycle state. " +
+            "The address book helm_peer_message routes against (mail ↔ session mapping is durable). Subagent children are NOT here — hive_children lists those.",
+          parameters: {
+            status: {
+              type: "string",
+              description: 'Roster lifecycle filter (WI-122 grammar): "active" (default) | "archived" | "all".',
+            },
+          },
+          execute: async (args) => {
+            const status = args.status === undefined || String(args.status).trim() === "" ? "active" : String(args.status)
+            if (status !== "active" && status !== "archived" && status !== "all") {
+              throw new Error(`helm_peers: invalid status "${status}" — use "active" (default), "archived", or "all".`)
+            }
+            const peers = allPeers(this.directory).filter((p) => (status === "all" ? true : p.state === status))
+            if (peers.length === 0) {
+              return `No peer rows${status !== "all" ? ` with status "${status}"` : ""} — spawn one with helm_peer_spawn (brief + mail name).`
+            }
+            const lines = peers.map((p) => {
+              let line = `- \`${p.mail ?? "?"}\` — ${p.childId}`
+              if (p.label) line += ` — ${p.label}`
+              if (p.preset) line += ` · preset ${p.preset}`
+              if (p.wi) line += ` · ${p.wi}`
+              if (p.hats.length > 0) line += ` · hats:${p.hats.map((h) => `${h.hat}@${h.revAtDon}`).join(",")}`
+              if (p.parentSessionId && p.parentSessionId !== p.childId) line += ` · spawned by ${p.parentSessionId}`
+              line += p.state === "archived" ? ` · ARCHIVED${p.archivedAt ? ` ${p.archivedAt.slice(0, 10)}` : ""}` : ` · active`
+              return line
+            })
+            return [`Peer address book (${peers.length} row(s)${status !== "all" ? ` · status ${status}` : ""}):`, ...lines, "", "Mail a peer with helm_peer_message(peer: <mail>, message); reports from peers are delivered into your session automatically."].join("\n")
+          },
+          output: TEXT_OUT,
+        })
+      )
+
+      return () => {
+        spawnTool()
+        messageTool()
+        peersTool()
+      }
     })
 
     // ── WI-122 — hats self-serve + child lifecycle ───────────────────────────
