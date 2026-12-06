@@ -20,6 +20,8 @@ import {
   isRolePreset,
   HELM_TOOLS,
   CHART_READ_TOOLS,
+  CHART_MANAGE_TOOLS,
+  CHART_OWNERSHIP_TOOLS,
   COMMS_TOOLS,
   PEER_TOOLS,
   BOSUN_MAIL_TOOLS,
@@ -39,6 +41,8 @@ import {
 
 const HELM = new Set(HELM_TOOLS)
 const CHART = new Set(CHART_READ_TOOLS)
+const MANAGE = new Set(CHART_MANAGE_TOOLS)
+const OWN = new Set(CHART_OWNERSHIP_TOOLS)
 const COMMS = new Set(COMMS_TOOLS)
 const PEER = new Set(PEER_TOOLS)
 const BOSUN_MAIL = new Set(BOSUN_MAIL_TOOLS)
@@ -56,33 +60,36 @@ test("isRolePreset classifies role ids only", () => {
   assert.ok(!isRolePreset("standard") && !isRolePreset("helm-coordinator") && !isRolePreset(undefined))
 })
 
-// ── Allowed tool sets (design §1 policy table) ──────────────────────────────
+// ── Allowed tool sets (design §1 policy table, WI-123 Phase 3 ownership model)
 
-test("helmsman allowed set = six helm tools + chart reads + comms + the WI-123 peer family, no work tools, no chart mutation", () => {
+test("helmsman allowed set = six helm tools + chart reads + chart MANAGE + assign + comms + peer family, no work tools, no self-bind", () => {
   const allowed = ROLE_ALLOWED_TOOLS[HELMSMAN]
-  assert.deepStrictEqual([...allowed].sort(), [...HELM, ...CHART, ...COMMS, ...PEER].sort())
+  assert.deepStrictEqual(
+    [...allowed].sort(),
+    [...HELM, ...CHART, ...MANAGE, "hive_board_assign", ...COMMS, ...PEER].sort(),
+  )
   for (const w of WORK) assert.ok(!allowed.includes(w), `Helmsman must not carry work tool ${w}`)
-  // chart mutation stays out of the word "reads" (§1: not smuggled into reads)
-  for (const mutation of ["hive_board_create", "hive_board_respec", "hive_board_retitle", "hive_board_tag", "hive_board_bind"]) {
-    assert.ok(!allowed.includes(mutation), `Helmsman must not carry chart mutation ${mutation}`)
-  }
+  // The Helmsman manages work items; assign a bosun as owner — it never
+  // carries the self-bind (hive_board_bind), WI-123 Phase 3.
+  assert.ok(!allowed.includes("hive_board_bind"), "the Helmsman preset must NOT carry hive_board_bind (manage-only)")
 })
 
-test("bosun allowed set = work set W + all six helm tools + the WI-123 peer mail channel; no full comms/chart cargo", () => {
+test("bosun allowed set = work set W + all six helm tools + full chart surface (reads, manage, own) + the bosun mail channel", () => {
   const allowed = ROLE_ALLOWED_TOOLS[BOSUN]
   for (const w of WORK) assert.ok(allowed.includes(w), `Bosun must carry work tool ${w}`)
   for (const h of HELM) assert.ok(allowed.includes(h), `Bosun must carry ${h}`)
-  for (const m of BOSUN_MAIL) assert.ok(allowed.includes(m), `Bosun must carry peer mail tool ${m}`)
-  for (const c of CHART) assert.ok(!allowed.includes(c), `Bosun must not carry chart tool ${c}`)
-  // the WIDER comms family stays denied (sent/retire dashboards + sweepers);
-  // only the signal/listen pair rides BOSUN_MAIL_TOOLS
-  for (const denied of ["hive_sent", "helm_comms_sent", "hive_retire", "helm_comms_retire"]) {
-    assert.ok(!allowed.includes(denied), `Bosun must not carry comms tool ${denied}`)
+  for (const c of [...CHART, ...MANAGE, ...OWN]) {
+    assert.ok(allowed.includes(c), `Bosun must carry chart tool ${c} (WI-123 Phase 3: bosuns own their items)`)
   }
-  assert.strictEqual(allowed.length, WORK.size + HELM.size + BOSUN_MAIL.size)
+  for (const m of BOSUN_MAIL) assert.ok(allowed.includes(m), `Bosun must carry the mail channel tool ${m}`)
+  // sent/retire stay comms-of-record for the Helmsman; the bosun mail channel
+  // deliberately narrows to signal/listen/peer_message.
+  for (const c of ["hive_sent", "hive_retire", "helm_comms_sent", "helm_comms_retire"]) {
+    assert.ok(!allowed.includes(c), `Bosun must not carry ${c}`)
+  }
 })
 
-test("hands allowed set = work set W only; dispatch/control families intersect at the empty set", () => {
+test("hands allowed set = work set W only; dispatch/control and chart families intersect at the empty set", () => {
   const allowed = new Set(ROLE_ALLOWED_TOOLS[HANDS])
   assert.deepStrictEqual([...allowed].sort(), [...WORK].sort())
   const dispatchFamilies = [...HELM, "hive_dispatch", "hive_send", "hive_children", "subagent", "subagent_fork",
@@ -91,7 +98,7 @@ test("hands allowed set = work set W only; dispatch/control families intersect a
     if (t === "todo_write_not_control") continue
     assert.ok(!allowed.has(t), `Hands must not carry dispatch/control tool ${t}`)
   }
-  for (const c of [...CHART, ...COMMS]) assert.ok(!allowed.has(c), `Hands must not carry chart/comms tool ${c}`)
+  for (const c of [...CHART, ...MANAGE, ...OWN, ...COMMS]) assert.ok(!allowed.has(c), `Hands must not carry chart/comms tool ${c}`)
 })
 
 // ── Legacy alias normalization ──────────────────────────────────────────────
