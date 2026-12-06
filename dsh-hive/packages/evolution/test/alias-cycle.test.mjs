@@ -86,6 +86,7 @@ const GLOBAL_PAIRS = [
   ["hive_board_search", "helm_chart_search"],
   ["hive_board_read", "helm_chart_read"],
   ["hive_board_bind", "helm_chart_bind"],
+  ["hive_board_assign", "helm_chart_assign"],
   ["hive_board_create", "helm_chart_create"],
   ["hive_board_respec", "helm_chart_respec"],
   ["hive_board_retitle", "helm_chart_retitle"],
