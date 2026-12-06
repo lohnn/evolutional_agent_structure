@@ -18,8 +18,8 @@
  *                                viewer-bundle-specific and does not exist
  *                                in the dsh port)
  *
- * B4 registers the 8 `hive_board_*` model-facing tools (list/search/read/
- * bind/create/respec/retitle/tag — audit §4 names, near-verbatim
+ * B4 registers the 9 `hive_board_*` model-facing tools (list/search/read/
+ * bind/assign/create/respec/retitle/tag — audit §4 names, near-verbatim
  * contract-teaching descriptions). The awaken seam lands in B5, the
  * dream-complete seam in B6 (see scratch/dsh-migration/
  * dsh-migration-board-plan.md). Per the B-slice ruling (decisions D9/H1):
@@ -113,6 +113,14 @@ import {
 } from "./lib/board-transitions.js"
 import { isSessionAwakened } from "./lib/sessions-read.js"
 import { AWAKEN_ROUTE_PATH, createAwakenRouteHandler } from "./lib/awaken-route.js"
+// Phase 3 (WI-123): the ownership surface — the D5 gate's role-preset lane
+// (top-level bosun/hands presets bind WITHOUT /awaken; the Helmsman preset
+// is manage-only and refused verbatim) plus hive_board_assign, the
+// dispatcher's bind-on-behalf stamp. Factored into lib/ownership-tools.ts
+// + lib/role-ownership.ts (census-locked to @hive/dsh-helm/src/roles.ts by
+// test/phase3-ownership.test.mjs — importing helm HERE would cycle the
+// workspace); the index-side footprint stays a factory call + registrations.
+import { makeOwnershipTools } from "./lib/ownership-tools.js"
 // The command-surface transitions (WI-093): the locked-store write paths the
 // /board-close, /board-release and /board-reopen evolution commands drive.
 import {
@@ -227,7 +235,7 @@ export type {
  * (`.helm/dreams/`) by construction.
  */
 
-// ── B4: the 8 hive_board_* model-facing tools ─────────────────────────────────
+// ── B4: the 9 hive_board_* model-facing tools ─────────────────────────────────
 // Verbatim CLOSE ports of the OpenCode plugin's src/tools.ts definitions
 // (audit §4 table); per D9/H1 there is deliberately NO hive_board_start.
 // Three differences from the originals, all load-bearing and restated at
@@ -253,15 +261,22 @@ function resolveCaller(exec: { agent?: unknown }): {
   caller: string | null
   sessionID: string
   depth: number | undefined
+  /** RAW session-header agentPreset (may be undefined / a legacy id) — Phase 3 ownership gate. */
+  callerPreset: string | undefined
 } {
   const agent = exec.agent as
-    | { session?: { id?: string; header?: { delegationDepth?: unknown } }; id?: string }
+    | { session?: { id?: string; header?: { delegationDepth?: unknown; agentPreset?: unknown } }; id?: string }
     | undefined
   const sessionID = agent?.session?.id ?? agent?.id ?? "unknown-session"
   const caller = agent?.id ?? null
   const raw = agent?.session?.header?.delegationDepth
   const depth = typeof raw === "number" && Number.isFinite(raw) ? raw : undefined
-  return { caller, sessionID, depth }
+  // `agentPreset` is stamped on every session header by dsh-subagent's
+  // childSessionMeta / the session store (durable — dsh-session types). The
+  // ?. is stub-defensive only, exactly like the depth read above.
+  const rawPreset = agent?.session?.header?.agentPreset
+  const callerPreset = typeof rawPreset === "string" ? rawPreset : undefined
+  return { caller, sessionID, depth, callerPreset }
 }
 
 // ⚠️ LOAD-BEARING (WI-065, ported verbatim from OpenCode src/tools.ts). dsh's
@@ -305,6 +320,7 @@ const HELM_BOARD_ALIASES: Readonly<Record<string, string>> = {
   hive_board_search: "helm_chart_search",
   hive_board_read: "helm_chart_read",
   hive_board_bind: "helm_chart_bind",
+  hive_board_assign: "helm_chart_assign",
   hive_board_create: "helm_chart_create",
   hive_board_respec: "helm_chart_respec",
   hive_board_retitle: "helm_chart_retitle",
@@ -380,7 +396,7 @@ export class Board extends Service {
     this.awaken = config.awaken === true
     this.ctx.logger?.info?.("[board] storage module active (8 hive_board_* tools + 8 helm_chart_* alias twins registered)", {
       directory: this.directory,
-      tools: 16,
+      tools: 18,
     })
 
     const directory = this.directory
@@ -487,57 +503,12 @@ parameters: {
       })
 
     // ── hive_board_bind ──────────────────────────────────────────────────────
-    const bindTool = () =>
-      defineTool({
-        name: "hive_board_bind",
-        description:
-          "Bind the CURRENT session to a hive-board work item (.helm/board/WI-*.md): stamps this session as owner_session (+ group_id), moves the item to in_progress, appends the transition. " +
-          "Session identity is resolved from the runtime — you do NOT pass a session id. " +
-          "Enforced: the item must be un-owned, this session must not own another item (session⟷item is strictly 1:1), this session must be a HIVE-awakened top-level coordinator (an in_progress item with a non-coordinator owner is an illegal state), and this session must not be tombstoned in the item's released_sessions[].",
-        parameters: {
-          id: reqStr("Work item id, e.g. WI-007"),
-        },
-        output: TEXT_OUT,
-        async execute(args, exec) {
-          const { sessionID, depth } = resolveCaller(exec)
-          // ── the D5 gate: only an awakened top-level coordinator may own ─────
-          // (a) delegated children (delegationDepth > 0) may not own items —
-          // the dsh analogue of the original capability refusal; the citation
-          // travels in the text so a worker reading the refusal understands
-          // it is a ROLE boundary, not a broken tool.
-          if (depth !== undefined && depth > 0) {
-            return (
-              `Refused: delegated sessions (depth ${depth}) cannot own work items — only top-level HIVE coordinator sessions do. ` +
-              `(The original plugin refused capability sessions for the same reason: capability sessions cannot own work items.) ` +
-              `File or update items with helm_chart_create / helm_chart_respec / helm_chart_tag instead — ownership belongs to the coordinator.`
-            )
-          }
-          // (b) the session must be HIVE-awakened — In Progress requires an
-          // awakened coordinator owner (SCHEMA §3, invariant 1). The board
-          // READS the awaken ledger; @hive/dsh-evolution OWNS its writes.
-          if (!isSessionAwakened(directory, sessionID)) {
-            return "Refused: this session is not HIVE-awakened. Run /awaken first — In Progress requires an awakened coordinator owner (SCHEMA §3, invariant 1)."
-          }
-          const groupID = sessionID
-          const result = await bindSession(directory, args.id.trim(), sessionID, groupID)
-          if (!result.ok) {
-            const hint =
-              result.reason === "SESSION_OWNS_OTHER"
-                ? " To re-point this session, true-demote the currently owned item first (board demote — it tombstones this session there), then bind again."
-                : ""
-            return `Refused (${result.reason}): ${result.detail}${hint}`
-          }
-          if (result.action === "already-bound") {
-            return `${result.item.id} is already bound to this session — no-op.`
-          }
-          const absorbedNote =
-            result.action === "bound-absorbed" && result.absorbed
-              ? ` Pristine auto-registered placeholder ${result.absorbed} was absorbed (dissolved; lineage recorded on the bind transition).`
-              : ""
-          log("info", `[board] bind ${args.id.trim()} ← ${sessionID}`, { absorbed: result.absorbed ?? null })
-          return `Bound ${result.item.id} ("${result.item.title}") to this session (${sessionID}). Status: in_progress; owner_session + group_id stamped together; spec_hash stamped; transition appended.${absorbedNote}`
-        },
-      })
+    // ── hive_board_bind + hive_board_assign (WI-123 Phase 3) ────────────────
+    // The ownership surface lives in lib/ownership-tools.ts (the Phase-3 D5
+    // gate with the role-preset lane + the bind-on-behalf stamp). lib module
+    // on purpose: index.ts is a high-traffic seam — this keeps this file's
+    // Phase-3 footprint to the factory call + registrations.
+    const { bindTool, assignTool } = makeOwnershipTools({ directory, resolveCaller, log })
 
     // ── hive_board_create ────────────────────────────────────────────────────
     const createTool = () =>
@@ -770,7 +741,9 @@ parameters: {
       listTool(),
       searchTool(),
       readTool(),
-      bindTool(),
+      // WI-123 Phase 3: the ownership surface (factory-returned definitions)
+      bindTool,
+      assignTool,
       createTool(),
       respecTool(),
       retitleTool(),

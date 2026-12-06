@@ -181,16 +181,20 @@ test("open surface ⊆ census and ⊆ board's defineTool registrations; hive_boa
     "hive_board_search",
     "hive_board_read",
     "hive_board_bind",
+    "hive_board_assign",
     "hive_board_create",
     "hive_board_respec",
     "hive_board_retitle",
     "hive_board_tag",
   ])
   assert.deepEqual([...board].sort(), [...expectedBoard].sort(), `board cohort census drifted: [${[...board].sort().join(", ")}]`)
-  // census minus open == exactly { hive_board_bind } for the board family —
-  // the masked remainder of the board cohort is bind and nothing else
+  // census minus open == exactly { hive_board_bind, hive_board_assign } for
+  // the board family (WI-123 Phase 3): ownership moves — self-bind AND
+  // bind-on-behalf — stay denied to dormant sessions; the management surface
+  // is open, the ownership surface is not.
   const maskedBoard = [...expectedBoard].filter((n) => !open.has(n))
-  assert.deepEqual(maskedBoard, ["hive_board_bind"], "bind is the ONLY board tool still denied to dormant sessions")
+  assert.deepEqual(maskedBoard, ["hive_board_bind", "hive_board_assign"], "bind+assign are the ONLY board tools still denied to dormant sessions")
+  assert.ok(open.has("hive_board_assign") === false, "hive_board_assign must NEVER sit on the dormant open surface (ownership stays out of the dormant floor)")
 })
 
 test("lifecycle summons stay turn-scoped (never globally registered, gated by requireAwake)", () => {
@@ -285,11 +289,16 @@ test("hivemind partition == the 4 mailbox tools, ⊆ census, disjoint from dorma
 
 // ── P2 dual-name alias cycle legs ─────────────────────────────────────────────
 
-test("p2: the helm alias census (HELM_TOOL_ALIASES) == the mechanical rule over all 46 names (36 global + 10 summoned)", () => {
+test("p2: the helm alias census (HELM_TOOL_ALIASES) == the mechanical rule over every registered name (global + summoned)", () => {
   const map = collectHelmAliasMap()
   const global = collectGlobalHiveTools()
   const summoned = new Set(collectLifecycleSummons())
-  assert.equal(map.size, 46, `census 46 pairs, got ${map.size}: ${[...map.keys()].join(", ")}`)
+  // DERIVED, not a hard number: the census must cover exactly the global
+  // registrations plus the 10 summoned lifecycle tools, whatever the cohort
+  // grows to (WI-123's peer trio + assign rows kept tripping a pinned 46
+  // while two lanes edit the census in one tree — coverage is the invariant).
+  assert.ok(map.size >= 46, `census at least the 46 baseline pairs, got ${map.size}: ${[...map.keys()].join(", ")}`)
+  assert.equal(map.size, global.size + summoned.size, `census must cover every global tool + every summon (got ${map.size} vs ${global.size} global + ${summoned.size} summoned)`)
   const keys = new Set(map.keys())
   const missing = [...global].concat([...summoned]).filter((n) => !keys.has(n))
   const phantom = [...keys].filter((n) => !global.has(n) && !summoned.has(n))

@@ -224,8 +224,9 @@ export interface CapabilityInfo {
  * - @hive/dsh-painpoints: hive_note_painpoint / hive_painpoints_list /
  *   hive_painpoints_harvest,
  * - @hive/dsh-board: hive_board_list / hive_board_search / hive_board_read /
- *   hive_board_bind / hive_board_create / hive_board_respec /
- *   hive_board_retitle / hive_board_tag (B4; D9/H1: hive_board_start does
+ *   hive_board_bind / hive_board_assign / hive_board_create /
+ *   hive_board_respec / hive_board_retitle / hive_board_tag (B4 + the
+ *   WI-123 Phase-3 assign; D9/H1: hive_board_start does
  *   NOT exist on dsh and is deliberately absent from this census),
  * - this package: hive_dispatch.
  *
@@ -276,6 +277,7 @@ export const HIVE_TOOL_NAMES = [
   "hive_board_search",
   "hive_board_read",
   "hive_board_bind",
+  "hive_board_assign",
   "hive_board_create",
   "hive_board_respec",
   "hive_board_retitle",
@@ -324,13 +326,15 @@ export const HIVE_TOOL_NAMES = [
  * a global defineTool registration in @hive/dsh-board AND a member of
  * HIVE_TOOL_NAMES above (a rename must update both lists in one commit, or
  * the renamed tool silently falls back into the deny mask), and
- * `hive_board_bind` must keep NOT appearing. Guarded by
+ * `hive_board_bind` + `hive_board_assign` must keep NOT appearing (assign is
+ * the WI-123 dispatcher lane — its callers are helm-fluent dispatchers, never
+ * a dormant session; ownership stays out of the dormant floor). Guarded by
  * `test/tool-gate-sync.test.mjs` (mask-vs-cohort leg) and
  * `test/dormant-open-surface.test.mjs` (the runtime leg: real registration,
  * real deny, real lift).
  */
 export const HIVE_DORMANT_OPEN_TOOLS = [
-  // ── @hive/dsh-board (WI-066: discovery + authoring; bind stays masked) ───
+  // ── @hive/dsh-board (WI-066: discovery + authoring; bind+assign masked) ──
   "hive_board_list",
   "hive_board_search",
   "hive_board_read",
@@ -428,11 +432,12 @@ export const HELM_TOOL_ALIASES: Readonly<Record<string, string>> = {
   hive_dream_supersede: "helm_dream_supersede",
   hive_dream_mark_stale: "helm_dream_mark_stale",
   hive_dream_detect_duplicates: "helm_dream_detect_duplicates",
-  // ── @hive/dsh-board (8 global) ───────────────────────────────────────────
+  // ── @hive/dsh-board (9 global) ───────────────────────────────────────────
   hive_board_list: "helm_chart_list",
   hive_board_search: "helm_chart_search",
   hive_board_read: "helm_chart_read",
   hive_board_bind: "helm_chart_bind",
+  hive_board_assign: "helm_chart_assign",
   hive_board_create: "helm_chart_create",
   hive_board_respec: "helm_chart_respec",
   hive_board_retitle: "helm_chart_retitle",
