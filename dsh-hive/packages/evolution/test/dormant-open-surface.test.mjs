@@ -98,17 +98,23 @@ await new Promise((r) => setTimeout(r, 50))
 // deny filter can see them (W-088) and so "masked" vs "not installed" is
 // distinguishable. Both plugins share the SAME tmp workspace (the gate's
 // ledger and the board's store co-locate by directory, as in production).
+// WI-123 mail-floor leg: @hive/dsh-hivemind is mounted too — hive_signal/
+// hive_listen sit on the dormant-open surface and must be REGISTERED here
+// for the open-surface legs to mean anything (absence-by-restriction, not
+// absence-by-not-installed).
 // TOKEN-ECONOMY D4 leg: the dream + painpoints cohort is mounted too, so the
 // standing dream-surface mask and the /dream toggle are provable against
 // registrations that really exist (absence-by-restriction, not absence-by-
 // not-installed).
 ctx.plugin(Board, { directory: FIX })
 const DreamArchive = (await import("@hive/dsh-dream-archive")).default
+const Hivemind = (await import("@hive/dsh-hivemind")).default
 const HiveDreamTools = (await import("@hive/dsh-tools")).default
 const Painpoints = (await import("@hive/dsh-painpoints")).default
 ctx.plugin(DreamArchive, { directory: FIX })
 ctx.plugin(HiveDreamTools)
 ctx.plugin(Painpoints, { directory: FIX })
+ctx.plugin(Hivemind, { directory: FIX })
 ctx.plugin(Evolution, { directory: FIX })
 await new Promise((r) => setTimeout(r, 80))
 
@@ -147,6 +153,30 @@ test("wi066: the dormant open surface is VISIBLE to an un-awakened depth-0 agent
     assert.ok(def, `${name} must resolve on the dormant agent's scope (the gate must not mask it)`)
   }
 })
+
+// WI-123 mail floor: the call-home channel is structurally unmaskable. A
+// session without a working signal is untestable by construction — the live
+// finding (peer/wi124-close-verb, cold-resumed post-restart) was a bosun
+// reduced to hand-forging mail files on disk. These pins hold the floor to
+// the gate decision: whatever else the dormant gate restricts, signal +
+// listen resolve on the dormant scope, their helm_comms_* twins with them,
+// and the DORMANT explainer names them so the model can act (asserted again
+// on the rendered section below).
+test("wi123: the mail floor (signal+listen) resolves on the dormant agent's scope, twins with it", () => {
+  for (const name of ["hive_signal", "hive_listen"]) {
+    assert.ok(ctx.tools.get(name, dormant) !== undefined, `${name} must stay open for a dormant session (the unmaskable call-home floor)`)
+    assert.ok(openCanonical.has(name) === true, `${name} pinned on HIVE_DORMANT_OPEN_TOOLS (source truth)`)
+  }
+  for (const twin of aliasNamesOf("hive_signal").concat(aliasNamesOf("hive_listen"))) {
+    assert.ok(ctx.tools.get(twin, dormant) !== undefined, `twin ${twin} resolves on the dormant scope iff its canonical twin is open`)
+  }
+})
+
+// (the twins' map is the census the P2 alias cycle maintains)
+function aliasNamesOf(canonical) {
+  const twin = aliasMap.get(canonical)
+  return twin ? [twin] : []
+}
 
 test("p2 alias cycle: the open surface's helm_chart_* twins resolve for the dormant agent (twin-open rule)", () => {
   for (const name of [...openCanonical]) {
@@ -415,7 +445,8 @@ new SP(ctx2, { includeHarnessIdentity: true, includeRuntimeContext: false, perso
 new Tools(ctx2, {})
 new Commands(ctx2, {})
 new Subagents(ctx2, {})
-const Hivemind = (await import("@hive/dsh-hivemind")).default
+// Hivemind is imported once at the top (WI-123 mounts it in the main
+// composition for the mail-floor legs); this second composition reuses it.
 ctx2.plugin(Board, { directory: FIX2 })
 ctx2.plugin(Hivemind, { directory: FIX2 })
 ctx2.plugin(Evolution, { directory: FIX2, hivemind: false })

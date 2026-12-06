@@ -104,6 +104,11 @@ const CHART = ["hive_board_list", "hive_board_search", "hive_board_read"]
 // self-binds, it only assigns).
 const CHART_MANAGE = ["hive_board_create", "hive_board_respec", "hive_board_retitle", "hive_board_tag", "hive_board_assign"]
 const COMMS = ["hive_signal", "hive_listen", "hive_sent", "hive_retire"]
+// WI-123 mail floor: signal + listen sit on HIVE_DORMANT_OPEN_TOOLS — the
+// unmaskable call-home channel (live finding: a cold-resumed bosun reduced
+// to hand-forging mail files). The remaining comms pair stays dormant-masked.
+const MAIL_FLOOR = ["hive_signal", "hive_listen"]
+const COMMS_REST = ["hive_sent", "hive_retire"]
 const HELM_TOOLS = ["helm_dispatch", "helm_status", "helm_prompt", "helm_collect", "helm_resume", "helm_cancel"]
 const CARGO = ["hive_dispatch", "hive_send", "hive_children"]
 
@@ -153,19 +158,21 @@ ctx.emit("agent/created", { agent: transition, source: "startup" })
 // emissions mutate shared state, so the assertion that pins a step must run
 // after THAT emit exactly (node:test bodies run after the whole module load).
 
-test("blank standard: dormant deny applies (comms+cargo hidden; chart reads are the OPEN surface)", () => {
-  for (const n of [...COMMS, ...CARGO, "hive_board_bind"]) {
+test("blank standard: dormant deny applies (residual comms+cargo hidden; chart reads + the mail floor are OPEN)", () => {
+  for (const n of [...COMMS_REST, ...CARGO, "hive_board_bind"]) {
     assert.ok(ctx.tools.get(n, transition) === undefined, `${n} dormant-masked on blank standard`)
   }
-  for (const n of [...CHART, ...HELM_TOOLS]) {
-    assert.ok(ctx.tools.get(n, transition) !== undefined, `${n} open on blank standard`)
+  for (const n of [...CHART, ...HELM_TOOLS, ...MAIL_FLOOR]) {
+    assert.ok(ctx.tools.get(n, transition) !== undefined, `${n} open on blank standard${MAIL_FLOOR.includes(n) ? " (WI-123 mail floor, unmaskable)" : ""}`)
   }
 })
 
 test("entering a role lifts the dormant holds and composes the role surface", () => {
   ctx.agentPresets.current = "helmsman"
-  // BEFORE: the dormant holds hide comms (a real prior state, §2.4's bug case)
-  assert.ok(ctx.tools.get("hive_signal", transition) === undefined, "precondition: comms dormant-masked before the selection")
+  // BEFORE: the dormant holds hide the residual comms pair (a real prior
+  // state, §2.4's bug case — signal/listen stay open as the WI-123 floor)
+  assert.ok(ctx.tools.get("hive_sent", transition) === undefined, "precondition: residual comms dormant-masked before the selection")
+  assert.ok(ctx.tools.get("hive_signal", transition) !== undefined, "precondition: the mail floor holds before the selection too")
   ctx.emit("agent-preset/selected", TRANSITION, "helmsman")
   for (const n of [...CHART, ...COMMS]) {
     assert.ok(ctx.tools.get(n, transition) !== undefined, `${n} visible after committed selection`)
@@ -179,13 +186,13 @@ test("entering a role lifts the dormant holds and composes the role surface", ()
   }
 })
 
-test("leaving the role re-enters the ordinary decideGate path (dormant deny re-applies)", () => {
+test("leaving the role re-enters the ordinary decideGate path (dormant deny re-applies; the floor stays)", () => {
   ctx.agentPresets.current = undefined
   ctx.emit("agent-preset/selected", TRANSITION, "standard")
-  for (const n of [...COMMS, ...CARGO, "hive_board_bind"]) {
+  for (const n of [...COMMS_REST, ...CARGO, "hive_board_bind"]) {
     assert.ok(ctx.tools.get(n, transition) === undefined, `${n} dormant-masked again on the way out`)
   }
-  for (const n of [...CHART, ...HELM_TOOLS]) {
+  for (const n of [...CHART, ...HELM_TOOLS, ...MAIL_FLOOR]) {
     assert.ok(ctx.tools.get(n, transition) !== undefined, `${n} open again on standard`)
   }
 })

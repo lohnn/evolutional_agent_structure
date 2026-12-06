@@ -340,8 +340,23 @@ export const HIVE_TOOL_NAMES = [
  * 1:1 work item (board-decisions D6/D8), so there is no pre-awaken use bind
  * could serve — presence would only manufacture failures worse than absence.
  *
+ * THE MAIL FLOOR (WI-123, live finding: peer/wi124-close-verb turn 2,
+ * 2026-12-06): `hive_signal` + `hive_listen` join the open surface. A session
+ * without a working call-home channel is untestable-by-construction — when
+ * the peer gate's role detection missed (cold resume without a preset
+ * remount), the masked signal was the SECOND failure stacked on the first,
+ * and the only escape was hand-forging mail files on disk. The floor makes
+ * the mail channel structurally unmaskable: whatever else the gate decides,
+ * a session can always report, ask, and read its replies. A dormant session
+ * is a legitimately addressable correspondent (peers, user-seeded
+ * questions), and signal/listen carry no ownership or roster powers — the
+ * send is merely a mail file, its receipt a reply into the same unprivileged
+ * session. Only the canonical names sit here; the helm_comms_signal/helm_
+ * comms_listen twins ride the twins' openness via expandWithAliases.
+ *
  * KEEP IN SYNC (same discipline as HIVE_TOOL_NAMES): every name here must be
- * a global defineTool registration in @hive/dsh-board AND a member of
+ * a global defineTool registration in the cohort — the board half by
+ * @hive/dsh-board, the mail floor by @hive/dsh-hivemind — AND a member of
  * HIVE_TOOL_NAMES above (a rename must update both lists in one commit, or
  * the renamed tool silently falls back into the deny mask), and
  * `hive_board_bind` + `hive_board_assign` must keep NOT appearing (assign is
@@ -360,6 +375,9 @@ export const HIVE_DORMANT_OPEN_TOOLS = [
   "hive_board_respec",
   "hive_board_retitle",
   "hive_board_tag",
+  // ── @hive/dsh-hivemind (WI-123: the unmaskable call-home floor) ──
+  "hive_signal",
+  "hive_listen",
 ] as const
 
 /**
@@ -1174,11 +1192,30 @@ export class Evolution extends Service {
         // preset, mirroring the ApiSession resume path) and drain the whole
         // still-pending mailbox in dispatch order — the resume itself is the
         // turn-start mechanism, and every queued mail rides the same wake.
+        // The preset source discipline (WI-123, live finding: peer/wi124-
+        // close-verb turn 2): the peer row's `preset` (written at spawn) is
+        // the fast source; rows spawned before that field existed fall back
+        // to the session's OWN record — projections.values.agentPreset, the
+        // exact read dsh's ApiSession resume path makes (`presetForObservation`),
+        // header.agentPreset as the unprojected fallback. Resuming WITHOUT a
+        // mount is the bug itself: the resumed context is unbound, the gate
+        // reads a non-role composition and denys the whole census — so the
+        // no-preset degenerate case logs LOUDLY (it would leave a role bosun
+        // masked and blind), never silently.
         const presets = optionalService<{ mount(ctx: unknown, id: string): Promise<unknown> }>(this.ctx, "agentPresets")
+        const coldPreset = row.preset ?? (await this.recordedPeerPreset(row.childId))
+        if (presets !== undefined && coldPreset === undefined) {
+          ctx.logger.warn?.(
+            "[evolution] cold peer wake skipped its preset remount — no preset on the ledger row and none recoverable from the persisted session; " +
+              "if this peer is a HELM role composition the dormant gate will mask its census (hive_signal/hive_listen refuse as unknown tools). " +
+              "Renormalize by re-spawning (helm_peer_spawn writes the preset onto the row) or by one round-trip while the peer is resident.",
+            { peer: row.childId, mail: row.mail ?? row.childId },
+          )
+        }
         const setup =
-          presets && row.preset
+          presets && coldPreset
             ? async (agentCtx: unknown) => {
-                await presets.mount(agentCtx, String(row.preset))
+                await presets.mount(agentCtx, coldPreset)
               }
             : undefined
         const handle = await agents.resume({ resumeSessionId: row.childId, ...(setup ? { setup } : {}) })
@@ -2912,6 +2949,18 @@ export class Evolution extends Service {
               sessionId: peerSessionId,
               mail,
               parentSessionId: callerSessionId,
+              // WI-123 — the row records the composition it was minted with.
+              // The cold-peer wake (hivemind/message listener below) remounts
+              // the preset from this field on `agents.resume` — for the whole
+              // life of the peer program this field was MISSING from every
+              // row, so after any restart the cold resume ran unmounted, the
+              // gate saw a non-role composition (`composedPresetOf` →
+              // undefined) and the dormant deny mask hid the bosun's entire
+              // census (`hive_signal` refused "unknown tool", live finding:
+              // peer/wi124-close-verb turn 2, 2026-12-06). The row is the
+              // fast source; the session's own record remains the fallback
+              // (recordedPeerPreset) for rows this spawn predates.
+              ...(presets ? { preset: presetId } : {}),
               ...(wiMeta !== undefined ? { wi: wiMeta } : {}),
               ...(resolvedHats.length > 0
                 ? { hatRevs: Object.fromEntries(resolvedHats.map((h) => [h.id, h.revision])) }
@@ -3668,9 +3717,72 @@ export class Evolution extends Service {
     const presets = optionalService<{ composedPreset(ctx: unknown): string | undefined }>(this.ctx, "agentPresets")
     try {
       return presets?.composedPreset(agent.ctx)
-    } catch {
-      // A half-mounted registry must not break the ordinary gate path.
+    } catch (err) {
+      // A half-mounted registry must not break the ordinary gate path — the
+      // degraded answer stays `undefined` (non-role), but a swallowed read
+      // that FLIPS A GATE DECISION must never be invisible (WI-123, live
+      // mechanism: exactly this degradation is what masked a cold-resumed
+      // role bosun's census). Loud one-line warn, nothing else changes.
+      this.ctx.logger.warn?.(
+        "[evolution] composedPreset read failed — the gate will treat this agent as NON-role (a HELM role composition whose read throws loses its exemption here)",
+        { error: err instanceof Error ? err.message : String(err) },
+      )
       return undefined
+    }
+  }
+
+  /**
+   * The preset a persisted peer session records about itself (WI-123 cold
+   * wake fallback for ledger rows that predate the row's `preset` field).
+   * ONE canonical truth, the read dsh's own ApiSession resume path makes:
+   * the all-projections observation's `agentPreset` value (registered from
+   * the session header at creation, advanced by `agent-preset/selected`),
+   * with the header itself as the unprojected fallback. Returns undefined
+   * when neither the session query service nor the value is available — the
+   * caller logs that loudly (resuming unmounted is the bug this unblocks).
+   */
+  private async recordedPeerPreset(peerSessionId: string): Promise<string | undefined> {
+    // Observation leases are caller-owned (the session-query contract — a
+    // prepared session stays pinned until the lease drops). `Symbol.dispose`
+    // is read dynamically: the disposable lib is not in this package's TS
+    // surface, and the runtime symbol is what the contract actually ships
+    // (absent at runtime → no drop; the observation reader's LRU/ref-count
+    // bound the pin either way).
+    const DISPOSE = (Symbol as { dispose?: symbol }).dispose
+    type Observation = {
+      header?: { agentPreset?: unknown }
+      projections?: { values?: Record<string, unknown> }
+    }
+    const sq = optionalService<{
+      observeSession(sessionId: string, options?: { projectionMode?: "all" | "none" }): Promise<Observation>
+    }>(this.ctx, "sessionQuery")
+    if (sq?.observeSession === undefined) return undefined
+    let observation: Observation | undefined
+    try {
+      observation = await sq.observeSession(peerSessionId)
+    } catch {
+      // A missing/corrupt/rotating session is an honest absence: the
+      // caller's loud warn covers it — this fallback must not throw out of
+      // the hivemind/message emitter.
+      return undefined
+    }
+    try {
+      const projected = observation?.projections?.values?.agentPreset
+      if (typeof projected === "string" && projected !== "") return projected
+      const headered = observation?.header?.agentPreset
+      if (typeof headered === "string" && headered !== "") return headered
+      return undefined
+    } finally {
+      if (observation !== undefined && DISPOSE !== undefined) {
+        const drop = (observation as unknown as Record<PropertyKey, unknown>)[DISPOSE]
+        if (typeof drop === "function") {
+          try {
+            drop.call(observation)
+          } catch {
+            // A failed lease release must never fail the wake.
+          }
+        }
+      }
     }
   }
 

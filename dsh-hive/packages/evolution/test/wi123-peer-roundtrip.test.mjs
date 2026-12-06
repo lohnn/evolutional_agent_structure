@@ -45,10 +45,20 @@ await new Promise((r) => setTimeout(r, 50))
 // ── Stub agents factory: create/resume/get with a killable residency ────────
 // A fake agent = { id, session:{id,header}, status, turns[] }; `followup`
 // appends {role, text, source} to `turns` — the recorded "turn input".
+// WI-123 gate leg: each fake agent also carries a scoped tools/prompt face
+// (exactly what `tools.restrict`/`systemPrompt.section` hit on a REAL
+// agent), so a gate decision on `agent/created` is OBSERVABLE — the maskLog
+// records every deny-mask application and its name list. The real factory
+// announces (`agent/created` fires after setup completes); the stub mirrors
+// that ordering, because the whole WI-123 bug is what the gate sees AT that
+// moment (post-mount or post-degradation).
 const resident = new Map()
 const durable = new Map()
 const createdLog = []
 const resumedLog = []
+const mountCalls = [] // stubPresets.mount invocations, in order ({ for, id })
+const maskLog = [] // scoped deny-mask applications ({ sessionId, deny })
+const warns = [] // logged warns (the loud-failure contract)
 let residencyDown = false // the simulated process restart
 
 const makeFakeAgent = (id, header = {}) => {
@@ -60,6 +70,16 @@ const makeFakeAgent = (id, header = {}) => {
       source: m.source ?? {},
     })
   }
+  // Scoped faces the gate reaches (agent.ctx?.tools?.restrict / systemPrompt):
+  agent.ctx = {
+    tools: {
+      restrict: (f) => {
+        maskLog.push({ sessionId: id, deny: [...(f?.deny ?? [])] })
+        return () => {}
+      },
+    },
+    systemPrompt: { section: () => {} },
+  }
   return agent
 }
 
@@ -68,6 +88,10 @@ const stubAgents = {
     createdLog.push({ sessionId: opts.sessionId, meta: opts.meta ?? {}, options: opts.agentOptions ?? null })
     const agent = makeFakeAgent(opts.sessionId, opts.meta ?? {})
     durable.set(opts.sessionId, { meta: opts.meta ?? {}, options: opts.agentOptions ?? null })
+    // The persisted session records what it was created with — the wake
+    // listener's fallback source (WI-123: sessions whose ledger row predates
+    // the row-level preset stamp).
+    stubSessionQuery.presets.set(opts.sessionId, opts.meta?.agentPreset ?? null)
     if (!residencyDown) resident.set(opts.sessionId, agent)
     return { agent, dispose: async () => {} }
   },
@@ -77,20 +101,37 @@ const stubAgents = {
   },
   async resume(opts) {
     resumedLog.push(opts.resumeSessionId)
+    resumeSetupCalls.push({ resumeSessionId: opts.resumeSessionId, hadSetup: typeof opts.setup === "function" })
     const stored = durable.get(opts.resumeSessionId)
     const agent = makeFakeAgent(opts.resumeSessionId, stored?.meta ?? {})
     if (!residencyDown) resident.set(opts.resumeSessionId, agent)
+    // The REAL factory's ordered lifecycle: setup completes while the agent
+    // is unpublished, THEN announce (`agent/created`) — the gate decides on
+    // a mounted composition. Mirror that order; the WI-123 scenes below pin
+    // exactly what the gate saw.
+    if (typeof opts.setup === "function") await opts.setup(agent.ctx)
+    ctx.emit("agent/created", { agent, source: "resume" })
     return { agent, dispose: async () => {} }
   },
 }
 
+// stubPresets keeps a per-ctx composition bookkeeping (composedPreset) —
+// the same shape the real AgentPresetRegistry exposes: mount binds the
+// generation onto the agent ctx, composedPreset reads it back.
+const composedById = new WeakMap()
+const resumeSetupCalls = []
 const stubPresets = {
   async resolve(id) {
     if (id === "bosun") return { id }
     throw new Error(`unknown preset "${id}"`)
   },
-  async mount(_ctx, id) {
+  async mount(c, id) {
+    composedById.set(c, id)
+    mountCalls.push({ id })
     return { mounted: id }
+  },
+  composedPreset(c) {
+    return composedById.get(c)
   },
 }
 
@@ -103,7 +144,29 @@ const stubWorkspaces = {
 let renamedTitle
 const stubTitles = { rename: (_s, t) => { renamedTitle = t } }
 
+// WI-123 cold-wake fallback source: the session's own record (the exact read
+// dsh's ApiSession resume path makes — an all-projections observation). One
+// stub serves both fallback scenes; `mode: "off"` simulates a composition
+// without the service (the degenerate legacy-row edge).
+const stubSessionQuery = {
+  mode: "on",
+  presets: new Map(),
+  async observeSession(sessionId) {
+    if (this.mode === "off") throw new Error("sessionQuery unavailable (simulated absent service)")
+    const p = this.presets.get(sessionId) ?? null
+    return {
+      header: { agentPreset: p },
+      projections: { asOfSeq: 0, values: { agentPreset: p } },
+      ...(globalThis.Symbol.dispose ? { [globalThis.Symbol.dispose]: () => {} } : {}),
+    }
+  },
+}
+
 const dAgents = ctx.provide("agents", stubAgents)
+// The CURRENT agents-service disposer (scenes simulate a service restart by
+// disposing + re-providing; a stale disposer is a no-op and the re-provide
+// would fail "already registered").
+let currentAgentsDispose = dAgents
 ctx.provide("agentPresets", stubPresets)
 ctx.provide("workspaceRegistry", stubWorkspaces)
 ctx.provide("sessionTitle", stubTitles)
@@ -114,6 +177,12 @@ const stubDefaultModel = {
   currentSelection: function () { return stubDefaultModel.route },
 }
 ctx.provide("agentDefaultModel", stubDefaultModel)
+ctx.provide("sessionQuery", stubSessionQuery)
+// Warn sink: the loud-failure contract (a swallowed gate-relevant read must
+// be visible in the log) is pinned via the logger exporter — production
+// warns land in dsh's log; the harness mirrors them into an array.
+const logSink = []
+ctx.logger.exporter({ colors: 0, export: (message) => logSink.push(message) })
 
 const Board = (await import("@hive/dsh-board")).default
 const Hivemind = (await import("@hive/dsh-hivemind")).default
@@ -202,6 +271,12 @@ test("spawn: two top-level peers, self-registered station, briefs as first turns
   assert.ok(peers.every((r) => String(r.childId).startsWith("peer-")))
   const alpha = peers.find((r) => r.mail === "wi123-alpha")
   assert.equal(alpha.wi, "WI-123", "wi binding normalised onto the row")
+  // WI-123 — the row records the composition it was minted with: the cold
+  // wake's remount source (without it, every post-restart peer resumed
+  // unmounted and the dormant gate masked its census).
+  for (const p of peers) {
+    assert.equal(p.preset, "bosun", "peer rows record their preset (the cold-wake remount source)")
+  }
 
   // the first turn of each peer is identity + brief (a durable user message)
   for (const p of peers) {
@@ -279,8 +354,7 @@ test("restart: mail queued while the peer service is down stays durable; the nex
 
   // The service comes back (the dsh-web process is up again); the peer's
   // session is STILL not resident — the restart dropped every live agent.
-  const d2 = ctx.provide("agents", stubAgents)
-  void d2
+  currentAgentsDispose = ctx.provide("agents", stubAgents)
   // A restarted process owns NO live agents — residency starts empty (the
   // peer sessions persist on disk, not in memory).
   resident.clear()
@@ -359,3 +433,109 @@ test("spawn route: inherit falls back to the agent default as explicit agentOpti
   assert.equal(Object.keys(ledgerAfter.children).length, Object.keys(ledgerBefore.children).length, "no ledger row minted (the mail name stays free)")
   stubDefaultModel.route = { provider: "berget", model: "zai-org/GLM-5.3-Flash" }
 })
+
+// ── WI-123 gate-fix scenes: the cold peer must wake INTO its composition ────
+// Live mechanism (peer/wi124-close-verb, 2026-12-06): peer rows never carried
+// `preset`, so after any process restart the hivemind wake's `agents.resume`
+// ran WITHOUT the preset mount — the resumed context was unbound, the gate
+// read a non-role composition (`composedPresetOf` → undefined) and the
+// dormant deny mask swallowed the bosun's whole census: `hive_signal`
+// refused "unknown tool" five times in a row, `helm_dispatch` invisible
+// with it, while a resident peer on the same build was perfectly healthy.
+// These scenes pin the whole chain at the harness seam: the row stamp, the
+// row-sourced remount, the session-record fallback for rows that predate
+// the stamp, and the mail floor that survives even the unmountable edge.
+
+const LEDGER = path.join(WS, ".helm/agents/hive-children.json")
+const stripRowPreset = (mail) => {
+  const led = JSON.parse(fs.readFileSync(LEDGER, "utf8"))
+  for (const row of Object.values(led.children)) {
+    if (row.kind === "peer" && row.mail === mail) delete row.preset
+  }
+  fs.writeFileSync(LEDGER, JSON.stringify(led, null, 2))
+}
+const warnTexts = () =>
+  logSink.map((m) => (typeof m === "string" ? m : m.message ?? JSON.stringify(m))).join("\n")
+const masksFor = (sessionId) => maskLog.filter((m) => m.sessionId === sessionId)
+
+test("cold wake mounts the ROW preset — the resumed gate decision stays role-composed (no deny mask)", async () => {
+  // Fresh peer, spawned by the real tool: row carries preset (scene 1 pin).
+  await call("hive_peer_spawn", { brief: "cold-wake row-preset scene", name: "wi123-coldrow", coordinator_mail: "helmsman" }, helmAgent)
+  const row = rowsByMail("wi123-coldrow")[0]
+  // The row path must carry the wake WITHOUT the session fallback: delete the
+  // persisted-record entry so ONLY the row stamp can supply the preset.
+  stubSessionQuery.presets.delete(row.childId)
+
+  // Simulated process restart: residency gone; the session persists on disk
+  // (durable stub). A queued mail waits for the cold wake.
+  currentAgentsDispose()
+  await call("hive_peer_message", { peer: "wi123-coldrow", message: "You are cold — wake into your composition." }, helmAgent)
+  currentAgentsDispose = ctx.provide("agents", stubAgents)
+  resident.clear()
+
+  await call("hive_peer_message", { peer: "wi123-coldrow", message: "Third — this one wakes you." }, helmAgent)
+  const woken = await until(() => resident.get(row.childId) !== undefined)
+  assert.ok(woken, "the cold wake resumed the peer")
+  const setups = resumeSetupCalls.filter((s) => s.resumeSessionId === row.childId)
+  assert.ok(setups.length >= 1 && setups.every((s) => s.hadSetup), "EVERY cold resume carried the preset-mount setup (row-sourced)")
+  assert.ok(mountCalls.some(({ id }) => id === "bosun"), "the resume mounted the row's preset before announce")
+  assert.equal(masksFor(row.childId).length, 0, "the gate saw a role composition at agent/created — the dormant deny mask never fired")
+  const drained = resident.get(row.childId).turns.filter((t) => t.source.form === "relay")
+  assert.ok(drained.some((t) => t.text.includes("wake into your composition")), "the queued mail rode the same wake")
+  assert.ok(
+    !warnTexts().includes("cold peer wake skipped its preset remount"),
+    "no loud warn on the healthy path",
+  )
+})
+
+test("legacy row (no preset on the ledger) falls back to the session's own record and mounts it", async () => {
+  await call("hive_peer_spawn", { brief: "legacy row fallback scene", name: "wi123-legacyrow", coordinator_mail: "helmsman" }, helmAgent)
+  stripRowPreset("wi123-legacyrow")
+  const row = rowsByMail("wi123-legacyrow")[0]
+  assert.equal(row.preset, undefined, "precondition: the row is legacy-shaped (no preset)")
+
+  currentAgentsDispose()
+  await call("hive_peer_message", { peer: "wi123-legacyrow", message: "queued for the legacy wake" }, helmAgent)
+  currentAgentsDispose = ctx.provide("agents", stubAgents)
+  resident.clear()
+  await call("hive_peer_message", { peer: "wi123-legacyrow", message: "wake up" }, helmAgent)
+  const woken = await until(() => resident.get(row.childId) !== undefined)
+  assert.ok(woken, "the legacy row still woke")
+  const setups = resumeSetupCalls.filter((s) => s.resumeSessionId === row.childId)
+  assert.ok(setups.length >= 1 && setups.every((s) => s.hadSetup), "the fallback sourced the mount setup from the session record")
+  assert.ok(mountCalls.some(({ id }) => id === "bosun"), "the fallback mounted the persisted session's agentPreset")
+  assert.equal(masksFor(row.childId).length, 0, "the gate saw a role composition at agent/created (fallback path, no deny mask)")
+  assert.ok(resident.get(row.childId).turns.some((t) => t.source.form === "relay" && t.text.includes("legacy wake")), "mail drained")
+})
+
+test("degenerate edge (legacy row AND no sessionQuery): loud warn, deny mask minus the mail floor, mail still drains", async () => {
+  await call("hive_peer_spawn", { brief: "degenerate scene", name: "wi123-degenerate", coordinator_mail: "helmsman" }, helmAgent)
+  stripRowPreset("wi123-degenerate")
+  const row = rowsByMail("wi123-degenerate")[0]
+  stubSessionQuery.presets.delete(row.childId)
+  stubSessionQuery.mode = "off"
+  try {
+    currentAgentsDispose()
+    await call("hive_peer_message", { peer: "wi123-degenerate", message: "queued in the degenerate state" }, helmAgent)
+    currentAgentsDispose = ctx.provide("agents", stubAgents)
+    resident.clear()
+    await call("hive_peer_message", { peer: "wi123-degenerate", message: "wake into a half-degraded world" }, helmAgent)
+    await until(() => resident.get(row.childId) !== undefined)
+    assert.ok(resumesWithoutSetup(row.childId) >= 1, "the degenerate resume went through WITHOUT a mount (honest degradation)")
+    assert.ok(warnTexts().includes("cold peer wake skipped its preset remount"), "the unmountable edge is LOUD in the log, never silent")
+    const denied = masksFor(row.childId).at(-1)?.deny ?? []
+    assert.ok(denied.includes("hive_dispatch"), "the deny mask still covers the non-floor census (dispatch)")
+    assert.ok(!denied.includes("hive_signal") && !denied.includes("hive_listen"),
+      "THE MAIL FLOOR SURVIVES the unmountable edge: a peer reduced to the deny mask can still call home (the wi124 failure is structurally unreachable)")
+    assert.ok(
+      resident.get(row.childId).turns.some((t) => t.source.form === "relay" && t.text.includes("degenerate state")),
+      "the mail drained anyway — degradation must not eat the peer's mail",
+    )
+  } finally {
+    stubSessionQuery.mode = "on"
+  }
+})
+
+function resumesWithoutSetup(sessionId) {
+  return resumeSetupCalls.filter((s) => s.resumeSessionId === sessionId && !s.hadSetup).length
+}

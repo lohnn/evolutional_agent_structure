@@ -131,6 +131,16 @@ function collectBoardCohortTools() {
   return names
 }
 
+/** The defineTool registrations of ONE package (source-truth membership check for the open surface). */
+function collectPackageTools(pkg) {
+  const names = new Set()
+  walkTs(path.join(MONOREPO, "packages", pkg, "src"), (file) => {
+    const text = fs.readFileSync(file, "utf8")
+    for (const m of text.matchAll(/defineTool\(\{\s*name:\s*"(hive_[a-z0-9_]+)"/g)) names.add(m[1])
+  })
+  return names
+}
+
 test("globally registered hive_* tools across the cohort == the deny mask base (HIVE_TOOL_NAMES)", () => {
   const registered = collectGlobalHiveTools()
   const masked = collectDenyMask()
@@ -145,8 +155,14 @@ test("globally registered hive_* tools across the cohort == the deny mask base (
 })
 
 // WI-066: the dormant OPEN surface — exact membership pinned, subset of both
-// the census and the board's real registrations, bind forever excluded.
-test("dormant open surface == the 7 board discovery/authoring tools (exact, no bind)", () => {
+// the census and the registering package's real tools, bind forever excluded.
+// WI-123 adds the MAIL FLOOR (hive_signal/hive_listen, registered by
+// @hive/dsh-hivemind): a session without a working call-home channel is
+// untestable by construction — when the peer gate's role detection missed
+// (cold resume without a preset remount), the masked signal was the SECOND
+// failure stacked on the first, and the only escape was hand-forging mail
+// files on disk. The floor makes the channel structurally unmaskable.
+test("dormant open surface == 7 board discovery/authoring tools + the 2-mail floor (exact, no bind)", () => {
   const open = collectOpenSurface()
   assert.deepEqual(
     [...open].sort(),
@@ -158,21 +174,34 @@ test("dormant open surface == the 7 board discovery/authoring tools (exact, no b
       "hive_board_retitle",
       "hive_board_search",
       "hive_board_tag",
+      "hive_listen",
+      "hive_signal",
     ],
     `HIVE_DORMANT_OPEN_TOOLS drifted — got [${[...open].sort().join(", ")}]. ` +
-      `The dormant surface is the board's discovery/authoring half ONLY; touching it is a WI-066-level decision.`
+      `The dormant surface is the board's discovery/authoring half PLUS the WI-123 mail floor (signal+listen); touching either half is a conscious decision.`
   )
-  assert.equal(open.size, 7, `expected exactly 7 open tools, found ${open.size}`)
+  assert.equal(open.size, 9, `expected exactly 9 open tools (7 board + signal + listen), found ${open.size}`)
 })
 
-test("open surface ⊆ census and ⊆ board's defineTool registrations; bind stays masked", () => {
+test("open surface ⊆ census and ⊆ its registering package's defineTool registrations; bind stays masked", () => {
   const open = collectOpenSurface()
   const census = collectDenyMask()
   const board = collectBoardCohortTools()
+  const hivemind = collectPackageTools("hivemind")
+  const BOARD_HALF = new Set(["hive_board_list", "hive_board_search", "hive_board_read", "hive_board_create", "hive_board_respec", "hive_board_retitle", "hive_board_tag"])
+  const MAIL_FLOOR = new Set(["hive_signal", "hive_listen"])
+  assert.deepEqual([...open].filter((n) => !BOARD_HALF.has(n) && !MAIL_FLOOR.has(n)).sort(), [],
+    "open surface holds exactly the two pinned halves — a third join requires a new conscious pin")
+  const boardHalf = [...open].filter((n) => BOARD_HALF.has(n))
+  assert.deepEqual(boardHalf.sort(), [...BOARD_HALF].sort(), `board half drifted: [${boardHalf.map((n) => BOARD_HALF.has(n) ? null : n).filter(Boolean)}]`)
+  assert.deepEqual([...open].filter((n) => MAIL_FLOOR.has(n)).sort(), [...MAIL_FLOOR].sort(), "mail floor drifted")
   const notCensused = [...open].filter((n) => !census.has(n))
-  const phantom = [...open].filter((n) => !board.has(n))
-  assert.deepEqual({ notCensused, phantom }, { notCensused: [], phantom: [] },
-    `open surface out of sync — not in HIVE_TOOL_NAMES: [${notCensused}], no defineTool registration in @hive/dsh-board: [${phantom}]`)
+  const phantomBoard = [...open].filter((n) => BOARD_HALF.has(n) && !board.has(n))
+  const phantomHivemind = [...open].filter((n) => MAIL_FLOOR.has(n) && !hivemind.has(n))
+  assert.deepEqual(
+    { notCensused, phantomBoard, phantomHivemind },
+    { notCensused: [], phantomBoard: [], phantomHivemind: [] },
+    `open surface out of sync — not in HIVE_TOOL_NAMES: [${notCensused}], no defineTool registration in @hive/dsh-board: [${phantomBoard}], no defineTool registration in @hive/dsh-hivemind: [${phantomHivemind}]`)
   for (const closed of ["hive_board_bind", "hive_board_assign", "hive_board_close"]) {
     assert.ok(!open.has(closed), `${closed} must NEVER sit on the dormant open surface (ownership-state verbs stay awakened-only, SNG-038; close joins them WI-124)`)
   }
@@ -274,7 +303,7 @@ test("dreamtime partition ⊆ census and disjoint from the dormant open surface"
 
 // TOKEN-ECONOMY D5-B: the HIVEmind standing partition — config-gated
 // (`hivemind: false`) off the TOP-LEVEL surface; children keep it by lineage.
-test("hivemind partition == the 4 mailbox tools, ⊆ census, disjoint from dormant-open and dispatch tools", () => {
+test("hivemind partition == the 4 mailbox tools, ⊆ census, standing-restricted only beyond the dormant floor", () => {
   const hiv = collectHivemindPartition()
   assert.deepEqual(
     [...hiv].sort(),
@@ -285,8 +314,20 @@ test("hivemind partition == the 4 mailbox tools, ⊆ census, disjoint from dorma
   const open = collectOpenSurface()
   const dreamtime = collectDreamtimePartition()
   const notCensused = [...hiv].filter((n) => !census.has(n))
-  const overlap = [...hiv].filter((n) => open.has(n) || dreamtime.has(n))
-  assert.deepEqual({ notCensused, overlap }, { notCensused: [], overlap: [] })
+  // WI-123: signal + listen JOIN the dormant-open surface (the unmaskable
+  // call-home floor) — they are deliberately in BOTH lists. The dormant floor
+  // and the standing D5-B economy answer different surfaces: the floor holds
+  // pre-awaken (the subject of this test file), the standing mask holds the
+  // AWAKENED top-level surface when a deployment opts out of the mailbox.
+  // The overlap must stay exactly the floor pair; retire/sent stay purely
+  // standing (a dormant session has no outbox worth masking for).
+  const overlapOpen = [...hiv].filter((n) => open.has(n))
+  const overlapDream = [...hiv].filter((n) => dreamtime.has(n))
+  assert.deepEqual(
+    { notCensused, overlapOpen, overlapDream },
+    { notCensused: [], overlapOpen: ["hive_signal", "hive_listen"], overlapDream: [] },
+    "hivemind partition out of sync — the dormant-open overlap must be exactly signal+listen"
+  )
   // The coordinator's dispatch toolset NEVER joins a standing partition — the
   // awakened surface without hivemind must still fully dispatch and steer.
   for (const core of ["hive_dispatch", "hive_send", "hive_children"]) {
