@@ -143,19 +143,17 @@ const GLOBAL_CENSUS = [
   "bash", "pwsh", "read", "read_image", "write", "edit", "glob", "grep",
   "job_output", "job_list", "job_kill", "todo_write", "web_fetch", "web_search",
   "hive_board_list", "hive_board_search", "hive_board_read",
-  "hive_board_bind", "hive_board_assign", "hive_board_create", "hive_board_respec",
-  "hive_board_retitle", "hive_board_tag",
+  "hive_board_bind", "hive_board_create", "hive_board_respec",
   "hive_signal", "hive_listen", "hive_sent", "hive_retire",
+  // WI-123 Phase 1+2: the comms alias twins and the peer family are real
+  // registrations in the host cohort, so the census carries both spellings.
+  "helm_comms_signal", "helm_comms_listen", "helm_comms_sent", "helm_comms_retire",
+  "hive_peer_spawn", "helm_peer_spawn", "hive_peer_message", "helm_peer_message",
+  "hive_peers", "helm_peers",
   "hive_dream_begin", "hive_dream_complete", "hive_note_painpoint",
   "hive_dispatch", "hive_send", "hive_children",
   "subagent", "subagent_fork", "workflow",
   "send_message", "list_agents", "wait_agent", "interrupt_agent",
-  // WI-123 Phase 1/2 (the peer leg): the peer spawn/comms family in BOTH
-  // spellings, plus the bosun mail alias spellings — the allowed tables carry
-  // both names by design, so the subtract math must see both.
-  "hive_peers", "hive_peer_spawn", "hive_peer_message",
-  "helm_peers", "helm_peer_spawn", "helm_peer_message",
-  "helm_comms_signal", "helm_comms_listen",
   // the LEGACY global helm row (kept one release; design §5.4) — role agents
   // shadow it with their scoped preset registration [definition identity must
   // be asserted in the real-composition leg; the mask here treats the global
@@ -237,77 +235,62 @@ test("gate math: hands deny set subtracts nothing allowed and keeps no reserved 
   assert.ok(!deny.includes("run_code"), "reserved transport must never enter restrict")
 })
 
-/** DERIVE the expected deny set from the LIVE policy table — enumeration is
- * the subtract-all-unapproved rule itself, so the test re-derives it instead
- * of hand-listing (survives cohort growth from any_lane; the spot members
- * below pin the specific WI-123 rulings: bind never for the Helmsman, chart
- * ownership carried by Bosun, Hands keeps the work set only). */
-function deniedFor(role) {
-  const allowed = new Set(roles.ROLE_ALLOWED_TOOLS[role])
-  return {
-    denied: GLOBAL_CENSUS.filter((n) => !allowed.has(n)).sort(),
-    allowed: GLOBAL_CENSUS.filter((n) => allowed.has(n)).sort(),
-  }
-}
-
-test("gate math: helmsman deny set = subtract-all-unapproved (self-bind stripped; manage+assign+comms+peer kept)", () => {
-  const { denied, allowed } = deniedFor("helmsman")
-  // spot pin — the WI-123 rulings:
-  assert.ok(denied.includes("hive_board_bind"), "Helmsman never carries the self-bind (manage-only)")
-  for (const keep of ["hive_board_assign", "hive_board_create", "hive_board_respec", "hive_board_retitle", "hive_board_tag",
-    "hive_board_list", "hive_board_search", "hive_board_read", "hive_signal",
-    "hive_peers", "helm_peer_spawn"]) {
-    assert.ok(allowed.includes(keep), `Helmsman keeps ${keep}`)
-  }
-  for (const strip of ["bash", "read", "write", "subagent", "workflow", "hive_dispatch", "hive_send"]) {
-    assert.ok(denied.includes(strip), `Helmsman strips ${strip}`)
-  }
-  assert.ok(!denied.includes("run_code"), "reserved transport never enters restrict")
-  // the enumeration rule itself, verified on 3 sample names:
-  assert.ok(denied.includes("todo_write") && denied.includes("web_fetch") && denied.includes("helm_comms_listen"))
+test("gate math: helmsman deny set strips work+dispatch tools but keeps chart reads and comms", () => {
+  const deny = computeRoleDenySet("helmsman", GLOBAL_CENSUS)
+  assert.deepEqual(deny.sort(), [
+    "bash", "pwsh", "read", "read_image", "write", "edit", "glob", "grep",
+    "job_output", "job_list", "job_kill", "todo_write", "web_fetch", "web_search",
+    "hive_board_bind", "hive_board_create", "hive_board_respec",
+    // the comms ALIAS spellings are registered but not in the helmsman
+    // allowed table (which names the canonical hive_* spellings) — the
+    // documented alias-trap of the phase-1 role tables (PEER_TOOLS carries
+    // both spellings; the wider comms family fix is phase-5 territory)
+    "helm_comms_signal", "helm_comms_listen", "helm_comms_sent", "helm_comms_retire",
+    "hive_dream_begin", "hive_dream_complete", "hive_note_painpoint",
+    "hive_dispatch", "hive_send", "hive_children",
+    "subagent", "subagent_fork", "workflow",
+    "send_message", "list_agents", "wait_agent", "interrupt_agent",
+    // run_code excluded from the RESTRICTION (reserved) — guard covers it
+  ].sort())
 })
 
-test("gate math: bosun deny set strips everything except W + helm + chart + peer-mail (WI-123 Phase 3)", () => {
-  const { denied, allowed } = deniedFor("bosun")
-  for (const n of ["hive_sent", "hive_retire",
+test("gate math: bosun deny set keeps W + six helm tools + the peer mail channel, strips chart/dashboards/dream/dispatch", () => {
+  const deny = computeRoleDenySet("bosun", GLOBAL_CENSUS).sort()
+  for (const n of ["hive_board_bind", "hive_board_create", "hive_board_respec",
+    // the DASHBOARD comms stay denied; only signal+listen ride the mail channel
+    "hive_sent", "hive_retire", "helm_comms_sent", "helm_comms_retire",
+    "hive_peer_spawn", "helm_peer_spawn", "hive_peers", "helm_peers",
     "hive_dream_begin", "hive_dream_complete", "hive_note_painpoint",
     "hive_dispatch", "hive_send", "hive_children",
     "subagent", "subagent_fork", "workflow",
     "send_message", "list_agents", "wait_agent", "interrupt_agent"]) {
-    assert.ok(denied.includes(n), `bosun must deny ${n}`)
+    assert.ok(deny.includes(n), `bosun must deny ${n}`)
   }
   for (const n of ["bash", "read", "helm_dispatch", "helm_status", "helm_prompt", "helm_collect", "helm_resume", "helm_cancel",
-    "hive_board_list", "hive_board_search", "hive_board_read",
-    "hive_board_bind", "hive_board_assign", "hive_board_create", "hive_board_respec",
-    "hive_board_retitle", "hive_board_tag",
-    "hive_signal", "hive_listen", "hive_peer_message"]) {
-    assert.ok(allowed.includes(n), `bosun must keep ${n}`)
+    "hive_signal", "helm_comms_signal", "hive_listen", "helm_comms_listen", "hive_peer_message", "helm_peer_message"]) {
+    assert.ok(!deny.includes(n), `bosun must keep ${n}`)
   }
-  assert.ok(!denied.includes("run_code"), "reserved transport never enters restrict")
+  assert.ok(!deny.includes("run_code"), "reserved transport never enters restrict")
 })
 
 // ── §2.3 gate behavior ───────────────────────────────────────────────────────
 
-test("helmsman census: six helm tools + chart reads + chart manage + assign + comms survive (§6.2 helmsman row, WI-123 Phase 3)", async () => {
+test("helmsman census: exactly six helm tools + three chart reads + four comms + six peer tools survive (§6.2 helmsman row)", async () => {
   const { tools, host } = rig(() => "helmsman")
   const agent = makeAgent(tools, { id: "top-helm" })
   await host.fire("agent/created", { agent, source: "startup" })
   const visible = tools.visible("top-helm").map((d) => d.name).sort()
   assert.deepEqual(visible,
     [...ROLE_ALLOWED_TOOLS.helmsman].sort())
-  assert.equal(visible.length, ROLE_ALLOWED_TOOLS.helmsman.length, "visible == the policy table exactly (24: 6 helm + 3 reads + 4 manage + assign + 4 comms + 6 peer spellings)")
+  assert.equal(visible.length, 19)
 })
 
-test("helmsman negative execution: hidden tools read as tool-not-found, allowed tools run (self-bind hidden; manage visible)", async () => {
+test("helmsman negative execution: hidden tools read as tool-not-found, allowed tools run", async () => {
   const { tools, host } = rig(() => "helmsman")
   const agent = makeAgent(tools, { id: "top-helm" })
   await host.fire("agent/created", { agent, source: "startup" })
   assert.equal(tools.execute("top-helm", "hive_board_read").kind, "EXECUTED")
-  // WI-123 Phase 3: the manage surface is EXECUTABLE from the station...
-  assert.equal(tools.execute("top-helm", "hive_board_create").kind, "EXECUTED")
-  assert.equal(tools.execute("top-helm", "hive_board_assign").kind, "EXECUTED")
-  // ...but the self-bind never is (Helmsman manages; assign a bosun as owner)
-  for (const n of ["bash", "write", "subagent", "workflow", "hive_board_bind"]) {
+  for (const n of ["bash", "write", "subagent", "workflow", "hive_board_create"]) {
     assert.equal(tools.execute("top-helm", n).kind, "UNKNOWN_TOOL", `${n} must be invisible`)
   }
 })

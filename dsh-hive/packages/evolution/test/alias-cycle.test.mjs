@@ -102,16 +102,20 @@ const GLOBAL_PAIRS = [
   ["hive_send", "helm_crew_send"],
   ["hive_children", "helm_crew_children"],
   ["hive_doctrine", "helm_doctrine"],
+  // WI-123 Phase 1+2 — the peer family (spawn/message/roster-read).
+  ["hive_peer_spawn", "helm_peer_spawn"],
+  ["hive_peer_message", "helm_peer_message"],
+  ["hive_peers", "helm_peers"],
 ]
 
-test("alias presence: all 30 global helm_* twins resolve alongside their hive_* names", () => {
+test("alias presence: all 33 global helm_* twins resolve alongside their hive_* names", () => {
   for (const [legacy, alias] of GLOBAL_PAIRS) {
     assert.ok(ctx.tools.get(legacy), `${legacy} still registered (old names untouched)`)
     assert.ok(ctx.tools.get(alias), `${alias} registered`)
   }
 })
 
-test("alias schema-identity (30 global pairs): same parameters, SAME execute/output.render references, same output schema", () => {
+test("alias schema-identity (33 global pairs): same parameters, SAME execute/output.render references, same output schema", () => {
   for (const [legacy, alias] of GLOBAL_PAIRS) {
     const a = ctx.tools.get(legacy)
     const b = ctx.tools.get(alias)

@@ -42,33 +42,12 @@ export const HELM_TOOLS: readonly string[] = [
   "helm_cancel",
 ]
 
-/** Chart reads — exactly list/search/read per §1. */
+/** Chart reads — exactly list/search/read per §1; chart mutation is not included. */
 export const CHART_READ_TOOLS: readonly string[] = [
   "hive_board_list",
   "hive_board_search",
   "hive_board_read",
 ]
-
-/**
- * Chart author/route surface (WI-123 Phase 3: "Helmsman manages, bosuns own").
- * Filing, specing, titling and tagging are MANAGEMENT — both the Helmsman
- * and Bosuns carry it; ownership (bind/assign) is a separate family below.
- */
-export const CHART_MANAGE_TOOLS: readonly string[] = [
-  "hive_board_create",
-  "hive_board_respec",
-  "hive_board_retitle",
-  "hive_board_tag",
-]
-
-/**
- * Chart ownership surface (WI-123 Phase 3): `hive_board_bind` takes an item
- * in the session's OWN name (bosun/hands top-level presets are bind-eligible
- * without /awaken), `hive_board_assign` stamps a NAMED peer session on
- * behalf of the dispatcher. The Helmsman carries assign only — it manages
- * work items and never owns one; "assign a bosun as owner".
- */
-export const CHART_OWNERSHIP_TOOLS: readonly string[] = ["hive_board_bind", "hive_board_assign"]
 
 /** Comms — chart-write, lifecycle, and painpoint tools are not included. */
 export const COMMS_TOOLS: readonly string[] = [
@@ -137,26 +116,17 @@ export const WORK_TOOLS: readonly string[] = [
 
 /** Per-role allowed model tools. Everything not allowed is denied. */
 export const ROLE_ALLOWED_TOOLS: Record<RolePresetId, readonly string[]> = {
-  // Helmsman (WI-123 Phase 3): six helm_* + the chart management surface
-  // (reads + create/respec/retitle/tag + assign — manages and routes, stamps
-  // owners on behalf) + comms + the WI-123 Phase 1+2 peer family. NEVER
-  // hive_board_bind: the Helmsman manages work items; assign a bosun as
-  // owner. No work tools.
-  [HELMSMAN]: [...HELM_TOOLS, ...CHART_READ_TOOLS, ...CHART_MANAGE_TOOLS, "hive_board_assign", ...COMMS_TOOLS, ...PEER_TOOLS],
-  // Bosun (WI-123 Phase 3): work set W + all six helm_* tools + the full
-  // chart surface — reads, manage (file/spec while routing), and ownership
-  // (bind its own item as a top-level peer WITHOUT /awaken; assign a named
-  // peer/time-successor on behalf) + the WI-123 Phase 2 peer mail channel.
+  // Helmsman: six helm_* + chart reads + comms + the WI-123 Phase 1+2 peer
+  // family (spawn/message/roster-read — the peer topology's control leg). No
+  // work tools — the chart and comms are Host-global tools admitted by the
+  // (phase-3) role gate, not plugin rows of the Helmsman declaration (§3).
+  [HELMSMAN]: [...HELM_TOOLS, ...CHART_READ_TOOLS, ...COMMS_TOOLS, ...PEER_TOOLS],
+  // Bosun: work set W + all six helm_* tools (§1: "Work set W … plus all six
+  // helm_* tools") + the WI-123 Phase 2 peer mail channel (signal + listen +
+  // peer message — the peer bosun's only way back to its coordinator).
   // Generic subagent/workflow cargo denied.
-  [BOSUN]: [
-    ...WORK_TOOLS,
-    ...HELM_TOOLS,
-    ...CHART_READ_TOOLS,
-    ...CHART_MANAGE_TOOLS,
-    ...CHART_OWNERSHIP_TOOLS,
-    ...BOSUN_MAIL_TOOLS,
-  ],
-  // Hands: work set W only. Every dispatch/control and chart surface denied.
+  [BOSUN]: [...WORK_TOOLS, ...HELM_TOOLS, ...BOSUN_MAIL_TOOLS],
+  // Hands: work set W only. Every dispatch/control surface denied.
   [HANDS]: [...WORK_TOOLS],
 }
 
@@ -220,8 +190,8 @@ export function roleDenialReason(role: RolePresetId, name: string): string {
     (role === HANDS
       ? `Hands have no dispatch or agent-control surfaces; report to your Bosun instead)`
       : role === BOSUN
-        ? `Bosun uses shell/files/search/web work tools, the six helm_* tools, and the chart surface (read/manage/own: hive_board_bind puts its own top-level session on an item; hive_board_assign stamps a named peer)`
-        : `a Helmsman orchestrates via helm_*, reads and manages the chart (hive_board_create/respec/retitle/tag + hive_board_assign — it never owns: assign a bosun as owner), and comms via hive_signal/listen/sent/retire)`) +
+        ? `Bosun uses shell/files/search/web work tools plus the six helm_* tools)`
+        : `a Helmsman orchestrates via helm_*, reads the chart via hive_board_*, and comms via hive_signal/listen/sent/retire)`) +
     `.`
   )
 }
