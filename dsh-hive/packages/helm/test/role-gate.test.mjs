@@ -145,6 +145,10 @@ const GLOBAL_CENSUS = [
   "hive_board_list", "hive_board_search", "hive_board_read",
   "hive_board_bind", "hive_board_assign", "hive_board_create", "hive_board_respec",
   "hive_board_retitle", "hive_board_tag",
+  // WI-124: the owner-only close verb joins the census in BOTH spellings —
+  // its allowed-table row names both (the deny-math discipline), so the
+  // subtract math must see both, exactly like the peer family above.
+  "hive_board_close", "helm_chart_close",
   "hive_signal", "hive_listen", "hive_sent", "hive_retire",
   "hive_dream_begin", "hive_dream_complete", "hive_note_painpoint",
   "hive_dispatch", "hive_send", "hive_children",

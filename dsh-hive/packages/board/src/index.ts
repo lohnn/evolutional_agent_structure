@@ -131,6 +131,17 @@ import {
   type ReleaseOptions,
 } from "./lib/board-commands.js"
 export { makeDrmCompleteCheck, makeDrmArtifacts } from "./lib/drm-read.js"
+// The handover checklist (WI-122; WI-124 hoist) — composed on BOTH close
+// paths (/board-close in evolution, hive_board_close here) from the child
+// registry + hat store + residue journals. Read at this package's root for
+// parity with every other lib surface; the consumer convention remains the
+// ./lib subpath (the B5/B6 seams).
+export {
+  formatHandoverAdvisory,
+  handoverChecklist,
+  hasDreamResidue,
+  type HandoverCheck,
+} from "./lib/handover.js"
 
 // Command transitions re-exported at the package root, like every transition
 // family (the evolution package consumes the ./lib subpath — the B5 seam's
@@ -235,7 +246,7 @@ export type {
  * (`.helm/dreams/`) by construction.
  */
 
-// ── B4: the 9 hive_board_* model-facing tools ─────────────────────────────────
+// ── B4: the 10 hive_board_* model-facing tools (B4's 9 + WI-124's close) ─────
 // Verbatim CLOSE ports of the OpenCode plugin's src/tools.ts definitions
 // (audit §4 table); per D9/H1 there is deliberately NO hive_board_start.
 // Three differences from the originals, all load-bearing and restated at
@@ -321,6 +332,7 @@ const HELM_BOARD_ALIASES: Readonly<Record<string, string>> = {
   hive_board_read: "helm_chart_read",
   hive_board_bind: "helm_chart_bind",
   hive_board_assign: "helm_chart_assign",
+  hive_board_close: "helm_chart_close",
   hive_board_create: "helm_chart_create",
   hive_board_respec: "helm_chart_respec",
   hive_board_retitle: "helm_chart_retitle",
@@ -394,9 +406,9 @@ export class Board extends Service {
     super(ctx, "board")
     this.directory = config.directory
     this.awaken = config.awaken === true
-    this.ctx.logger?.info?.("[board] storage module active (8 hive_board_* tools + 8 helm_chart_* alias twins registered)", {
+    this.ctx.logger?.info?.("[board] storage module active (10 hive_board_* tools + 10 helm_chart_* alias twins registered)", {
       directory: this.directory,
-      tools: 18,
+      tools: 20,
     })
 
     const directory = this.directory
@@ -503,12 +515,13 @@ parameters: {
       })
 
     // ── hive_board_bind ──────────────────────────────────────────────────────
-    // ── hive_board_bind + hive_board_assign (WI-123 Phase 3) ────────────────
+    // ── hive_board_bind + hive_board_assign + hive_board_close (WI-123/124) ─
     // The ownership surface lives in lib/ownership-tools.ts (the Phase-3 D5
-    // gate with the role-preset lane + the bind-on-behalf stamp). lib module
-    // on purpose: index.ts is a high-traffic seam — this keeps this file's
-    // Phase-3 footprint to the factory call + registrations.
-    const { bindTool, assignTool } = makeOwnershipTools({ directory, resolveCaller, log })
+    // gate with the role-preset lane + the bind-on-behalf stamp + the
+    // WI-124 owner-only close verb). lib module on purpose: index.ts is a
+    // high-traffic seam — this keeps this file's Phase-3 footprint to the
+    // factory call + registrations.
+    const { bindTool, assignTool, closeTool } = makeOwnershipTools({ directory, resolveCaller, log })
 
     // ── hive_board_create ────────────────────────────────────────────────────
     const createTool = () =>
@@ -732,7 +745,7 @@ parameters: {
         },
       })
 
-    // Register all 8 PLUS their helm_chart_* dual-name aliases (P2 cycle);
+    // Register all 10 PLUS their helm_chart_* dual-name aliases (P2 cycle);
     // each disposer is scoped to this service so the tools unwind together
     // with it. The deny mask on @hive/dsh-evolution (HIVE_TOOL_NAMES) covers
     // these names; see packages/evolution/test/tool-gate-sync.test.mjs + this
@@ -741,9 +754,11 @@ parameters: {
       listTool(),
       searchTool(),
       readTool(),
-      // WI-123 Phase 3: the ownership surface (factory-returned definitions)
+      // WI-123 Phase 3 + WI-124: the ownership surface (factory-returned
+      // definitions) — bind, assign, and the owner-only close verb.
       bindTool,
       assignTool,
+      closeTool,
       createTool(),
       respecTool(),
       retitleTool(),

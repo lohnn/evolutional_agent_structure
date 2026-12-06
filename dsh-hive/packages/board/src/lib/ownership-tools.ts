@@ -3,7 +3,8 @@
  * as a lib module. Contains (a) the Phase-3 form of `hive_board_bind` — the
  * D5 gate with the role-preset lane (top-level bosun/hands bind WITHOUT
  * /awaken; the Helmsman preset is manage-only and refused verbatim) — and
- * (b) `hive_board_assign`, the dispatcher's bind-on-behalf stamp.
+ * (b) `hive_board_assign`, the dispatcher's bind-on-behalf stamp — and
+ * (c) `hive_board_close` (WI-124), the owner-only DONE transition.
  *
  * WHY A LIB MODULE: board/src/index.ts is a high-traffic seam (the P5 naming
  * wave and the peer-registry wave both edit it in parallel lanes); housing
@@ -12,18 +13,43 @@
  * by the move — execute closures, schemas, and messages are pinned by
  * test/phase3-ownership.test.mjs and test/board-tools.test.mjs.
  *
+ * THE CLOSE VERB (WI-124 — the done-gate deadlock fix): /board-close is a
+ * model-invisible user command gated by evolution's requireAwake, which
+ * refuses every role-composed session — while the store's owner gate refuses
+ * every OTHER session. In the peer topology neither end of the ownership
+ * pair could close a bosun-owned item. The census tool breaks the deadlock
+ * WITHOUT widening the gate:
+ *   - a top-level bosun/hands preset session closes its OWN item (the
+ *     Phase-3 model: owners close their own work);
+ *   - an awakened top-level non-role session (the operator lane's model
+ *     surface) closes its own or an UN-OWNED item — exactly closeItem's
+ *     Phase-3 lane — and never another session's;
+ *   - the Helmsman preset is manage-only and refused verbatim
+ *     (HELM_MANAGE_ONLY_REFUSAL — closing is not managing; the operator lane
+ *     stays the fallback for un-owned items);
+ *   - delegated children (depth>0) and un-awakened callers are refused as
+ *     with bind (lineage / awaken gate);
+ *   - the close receipt + the WI-122 handover advisory are composed by the
+ *     SAME checker lib/handover.ts (hoisted here in WI-124) that the
+ *     /board-close verdict appends — and the advisory only advises
+ *     (advisory-with-log, never a gate).
+ *
  * deps threading: the module stays framework-light — it takes the caller
  * identity resolver and logger as injected deps so the preset/depth read
  * logic stays in exactly ONE place (index.ts resolveCaller), and it keeps
  * its own 4-line TEXT_OUT/reqStr copies rather than coupling to index.ts
- * internals. Every write goes through bindSession — the locked store
- * enforces un-owned target, target 1:1, tombstones, and pristine-placeholder
- * absorption; the append-only transition is the audit trail.
+ * internals. Every write goes through bindSession/closeItem — the locked
+ * store enforces the state rules; the append-only transition is the audit
+ * trail.
  */
 import { defineTool } from "@deepseek-ai/dsh-tools"
 import type { ContentBlock } from "@deepseek-ai/dsh-llm"
 
 import { bindSession } from "./board-transitions.js"
+import { closeItem } from "./board-commands.js"
+import { findItemByOwner, readItem } from "./board-store.js"
+import { normaliseItemId } from "./board-read.js"
+import { formatHandoverAdvisory, handoverChecklist } from "./handover.js"
 import { isSessionAwakened } from "./sessions-read.js"
 import { ownershipEligibility, normalizeAssignSessionId, HELM_MANAGE_ONLY_REFUSAL } from "./role-ownership.js"
 
@@ -46,10 +72,12 @@ const TEXT_OUT = {
 } as const
 
 const reqStr = (description: string) => ({ type: "string", required: true, description } as const)
+const str = (description: string) => ({ type: "string", description } as const)
 
 export function makeOwnershipTools(deps: OwnershipToolDeps): {
   bindTool: ReturnType<typeof defineTool>
   assignTool: ReturnType<typeof defineTool>
+  closeTool: ReturnType<typeof defineTool>
 } {
   const { directory, resolveCaller, log } = deps
   // ── hive_board_bind — the Phase-3 D5 gate ─────────────────────────────────
@@ -181,5 +209,121 @@ export function makeOwnershipTools(deps: OwnershipToolDeps): {
     },
   })
 
-  return { bindTool, assignTool }
+  // ── hive_board_close (WI-124: the owner-only DONE transition) ─────────────
+  // The census close verb. The advisory (WI-122 handover checklist) is
+  // composed by the SAME lib/handover.ts checker the /board-close verdict
+  // appends — the hoist (read halves of the hat store + child registry into
+  // this package) is what makes one checker serve both close paths. The
+  // write goes through closeItem (the WI-093 command path, inside the board
+  // lock) with this tool's own audit label; the reason line rides the
+  // transition note as the reviewer ack (the checklist's "not machine-
+  // checkable" line points at it).
+  const closeTool = defineTool({
+    name: "hive_board_close",
+    description:
+      "Close a hive-board work item as DONE WITHOUT A DREAM (§5.4 escape hatch, badged on the item): status → done, the close reason line recorded verbatim on the transition as the reviewer ack, and the WI-122 handover advisory appended (advisory only — never a gate). " +
+      "OWNER-ONLY: a role session (bosun/hands) closes its own item — once owned, an item's state belongs to its owning session (SCHEMA §2). " +
+      "An awakened top-level non-role session (the operator lane's surface) may also close an UN-OWNED item; another session's item is refused in every case. " +
+      "The Helmsman preset is manage-only: assign a bosun as owner, never close like one. " +
+      "Omit `id` to target the item THIS session owns (the 1:1 bind). " +
+      "A done item is the no-op consume: no transition is recorded.",
+    parameters: {
+      id: str("Work item id, e.g. WI-024 (case and zero-padding forgiving). Omit to target the item THIS session owns."),
+      reason: str("The close reason line — the reviewer ack. Recorded verbatim on the appended transition entry."),
+    },
+    output: TEXT_OUT,
+    async execute(args, exec) {
+      const { sessionID, depth, callerPreset, caller } = resolveCaller(exec)
+      const argsRec = args as Record<string, unknown>
+      // (1) lineage boundary first (same rule bind cites; the citation
+      // travels in the text so a worker reads it as a ROLE boundary).
+      if (depth !== undefined && depth > 0) {
+        return (
+          `Refused: delegated sessions (depth ${depth}) cannot close work items — ownership-state verbs belong to top-level sessions ` +
+          `(an owning HELM bosun, or an awakened coordinator per the Phase-3 ownership model). ` +
+          `Route the close decision through the session that owns the item or your coordinator.`
+        )
+      }
+      // (2) caller gate (the D5/Phase-3 math shared with bind): role lane,
+      // awaken lane, and the Helmsman's manage-only refusal, verbatim.
+      const verdict = ownershipEligibility(callerPreset, isSessionAwakened(directory, sessionID))
+      if (!verdict.ok) {
+        if (verdict.reason === "HELM_MANAGE_ONLY") return HELM_MANAGE_ONLY_REFUSAL
+        return "Refused: this session is not HIVE-awakened. Run /awaken first — closing is an ownership-state transition and requires an ownership-eligible session (SCHEMA §3, invariant 1 as updated by WI-123)."
+      }
+      // (3) target: args.id, else the session's own 1:1 item (/board-close's
+      // omit-id default, so both close paths behave identically).
+      const rawId = typeof argsRec.id === "string" ? argsRec.id.trim() : ""
+      let itemId: string
+      if (rawId === "") {
+        const ownedItem = findItemByOwner(directory, sessionID)
+        if (!ownedItem) {
+          return (
+            "✗ refused: no id was given and this session owns no board item (the 1:1 bind is empty — nothing rides on this session). " +
+            `Nothing was written. Pass id:"WI-024" once you have the target (helm_chart_list lists ids; done items need status:"all").`
+          )
+        }
+        itemId = ownedItem.id
+      } else {
+        const norm = normaliseItemId(rawId) ?? rawId
+        itemId = norm
+      }
+      // (4) fresh pre-read: shape the refusals the store would raise, but the
+      // role-caller-un-owned rule is THIS verb's own (closeItem's Phase-3
+      // lane lets the operator surface close un-owned items — a bosun may
+      // not): owners close their own work, un-owned items belong to the
+      // operator lane or an awakened coordinator.
+      const item = readItem(directory, itemId)
+      if (!item) {
+        return (
+          `✗ refused: no work item ${itemId} exists on this board. Nothing was written. ` +
+          `Re-call with the corrected id (helm_chart_list lists ids; done items need status:"all").`
+        )
+      }
+      if (item.owner_session === null && verdict.via === "role-preset") {
+        return (
+          `✗ refused: ${item.id} is un-owned (${item.status}) — a "${verdict.preset}" role session closes only its OWN item ` +
+          `(the Phase-3 model: owners close their own work; an un-owned item's state belongs to the operator lane or an awakened coordinator). ` +
+          `Nothing was written. Bind it first (hive_board_bind) if this item is yours to run.`
+        )
+      }
+      if (item.status === "done") {
+        return (
+          `✓ ${item.id} ("${item.title}") is already done — nothing to close, no transition recorded.`
+        )
+      }
+      const reason = typeof argsRec.reason === "string" && argsRec.reason.trim() !== "" ? argsRec.reason.trim() : undefined
+      const by = `hive_board_close:${caller ?? sessionID}`
+      const result = await closeItem(directory, item.id, {
+        actingSession: sessionID,
+        by,
+        ...(reason !== undefined ? { note: reason } : {}),
+      })
+      if (!result.ok) {
+        // the store's own gate (ALREADY_DONE / ITEM_OWNED on a race) — the
+        // canonical refusal text, command-identical wording.
+        return `✗ refused (${result.reason}): ${result.detail} — nothing was written.`
+      }
+      // WI-122 — the handover advisory (spec decision: advisory-with-log
+      // ONLY, never a hard gate), composed by the SAME checker the
+      // /board-close verdict appends (lib/handover.ts since the WI-124 hoist).
+      const advisory = formatHandoverAdvisory(handoverChecklist(directory, result.item.id))
+      log("info", `[board] close ${result.item.id} ← ${sessionID}`, {
+        from: item.status,
+        by,
+        ...(reason !== undefined ? { reason } : {}),
+      })
+      // The receipt is the /board-close verdict's shape, verbatim where the
+      // meaning is identical: same ✓ line, same reason line, same
+      // ownership-unchanged pointer — the two close paths print ONE shape.
+      return (
+        `✓ closed ${result.item.id} ("${result.item.title}"): ${item.status} → done, badged done_without_dream (§5.4 — this completion has no dream, no artifacts, and the badge says so in the history).` +
+        (reason ? ` Reason recorded on the transition: "${reason}".` : " No reason line was given.") +
+        ` Transition signed by:${by}. Ownership is UNCHANGED — /board-release ${result.item.id} frees this session to bind new work.` +
+        `\n\n${advisory}`
+      )
+    },
+  })
+
+  return { bindTool, assignTool, closeTool }
 }

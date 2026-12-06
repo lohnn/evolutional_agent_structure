@@ -287,6 +287,7 @@ export const HIVE_TOOL_NAMES = [
   "hive_board_read",
   "hive_board_bind",
   "hive_board_assign",
+  "hive_board_close",
   "hive_board_create",
   "hive_board_respec",
   "hive_board_retitle",
@@ -449,7 +450,12 @@ export const HELM_TOOL_ALIASES: Readonly<Record<string, string>> = {
   hive_dream_supersede: "helm_dream_supersede",
   hive_dream_mark_stale: "helm_dream_mark_stale",
   hive_dream_detect_duplicates: "helm_dream_detect_duplicates",
-  // ── @hive/dsh-board (9 global) ───────────────────────────────────────────
+  // ── @hive/dsh-board (10 global since WI-124) ─────────────────────────────
+  // WI-124: hive_board_close started life as /board-close's turn-scoped
+  // summon tool and is ALSO the board's standing census tool now — ONE pair,
+  // shared execute; the row below (in the summoned section) keeps serving
+  // both sides, and the board package's own alias table carries the same
+  // spelling.
   hive_board_list: "helm_chart_list",
   hive_board_search: "helm_chart_search",
   hive_board_read: "helm_chart_read",
@@ -500,6 +506,8 @@ export const HELM_TOOL_ALIASES: Readonly<Record<string, string>> = {
   // that name is TAKEN by the top-level orchestration seam (the helm_status
   // Bosun-status tool) and would throw as a duplicate global registration.
   hive_status: "helm_crew_status",
+  // WI-124: hive_board_close is now BOTH the /board-close summon tool AND a
+  // standing global census tool (@hive/dsh-board) — one pair either way.
   hive_board_close: "helm_chart_close",
   hive_board_release: "helm_chart_release",
   hive_board_reopen: "helm_chart_reopen",

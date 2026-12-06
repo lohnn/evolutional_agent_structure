@@ -65,10 +65,23 @@ export const CHART_MANAGE_TOOLS: readonly string[] = [
  * Chart ownership surface (WI-123 Phase 3): `hive_board_bind` takes an item
  * in the session's OWN name (bosun/hands top-level presets are bind-eligible
  * without /awaken), `hive_board_assign` stamps a NAMED peer session on
- * behalf of the dispatcher. The Helmsman carries assign only — it manages
- * work items and never owns one; "assign a bosun as owner".
+ * behalf of the dispatcher — and WI-124 adds `hive_board_close`, the
+ * owner-only DONE transition (a bosun closes its OWN item; the Helmsman
+ * preset manages and never closes: closing is an ownership-state act, and
+ * un-owned items stay the operator lane's /board-close). Unlike the other
+ * chart tables this one names BOTH spellings of the close pair: the
+ * deny-set math below is an EXACT allowed-name set, so an alias twin missing
+ * from the table masks the canonical name behind the legacy one (the
+ * WI-124/newer-family discipline — same reason BOSUN_MAIL_TOOLS names both).
+ * The pre-existing single-spelling chart tables keep their shape; widening
+ * them is a separate policy pass.
  */
-export const CHART_OWNERSHIP_TOOLS: readonly string[] = ["hive_board_bind", "hive_board_assign"]
+export const CHART_OWNERSHIP_TOOLS: readonly string[] = [
+  "hive_board_bind",
+  "hive_board_assign",
+  "hive_board_close",
+  "helm_chart_close",
+]
 
 /** Comms — chart-write, lifecycle, and painpoint tools are not included. */
 export const COMMS_TOOLS: readonly string[] = [
@@ -146,7 +159,8 @@ export const ROLE_ALLOWED_TOOLS: Record<RolePresetId, readonly string[]> = {
   // Bosun (WI-123 Phase 3): work set W + all six helm_* tools + the full
   // chart surface — reads, manage (file/spec while routing), and ownership
   // (bind its own item as a top-level peer WITHOUT /awaken; assign a named
-  // peer/time-successor on behalf) + the WI-123 Phase 2 peer mail channel.
+  // peer/time-successor on behalf; WI-124: close its OWN item — the
+  // done-gate deadlock fix) + the WI-123 Phase 2 peer mail channel.
   // Generic subagent/workflow cargo denied.
   [BOSUN]: [
     ...WORK_TOOLS,
@@ -220,8 +234,8 @@ export function roleDenialReason(role: RolePresetId, name: string): string {
     (role === HANDS
       ? `Hands have no dispatch or agent-control surfaces; report to your Bosun instead)`
       : role === BOSUN
-        ? `Bosun uses shell/files/search/web work tools, the six helm_* tools, and the chart surface (read/manage/own: hive_board_bind puts its own top-level session on an item; hive_board_assign stamps a named peer)`
-        : `a Helmsman orchestrates via helm_*, reads and manages the chart (hive_board_create/respec/retitle/tag + hive_board_assign — it never owns: assign a bosun as owner), and comms via hive_signal/listen/sent/retire)`) +
+        ? `Bosun uses shell/files/search/web work tools, the six helm_* tools, and the chart surface (read/manage/own: hive_board_bind puts its own top-level session on an item, hive_board_assign stamps a named peer, hive_board_close closes its OWN item — the WI-124 owner-only done verb)`
+        : `a Helmsman orchestrates via helm_*, reads and manages the chart (hive_board_create/respec/retitle/tag + hive_board_assign — it never owns and never closes: assign a bosun as owner; the close verb is the owner's, WI-124), and comms via hive_signal/listen/sent/retire)`) +
     `.`
   )
 }

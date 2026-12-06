@@ -165,7 +165,7 @@ test("dormant open surface == the 7 board discovery/authoring tools (exact, no b
   assert.equal(open.size, 7, `expected exactly 7 open tools, found ${open.size}`)
 })
 
-test("open surface ⊆ census and ⊆ board's defineTool registrations; hive_board_bind stays masked", () => {
+test("open surface ⊆ census and ⊆ board's defineTool registrations; bind stays masked", () => {
   const open = collectOpenSurface()
   const census = collectDenyMask()
   const board = collectBoardCohortTools()
@@ -173,27 +173,36 @@ test("open surface ⊆ census and ⊆ board's defineTool registrations; hive_boa
   const phantom = [...open].filter((n) => !board.has(n))
   assert.deepEqual({ notCensused, phantom }, { notCensused: [], phantom: [] },
     `open surface out of sync — not in HIVE_TOOL_NAMES: [${notCensused}], no defineTool registration in @hive/dsh-board: [${phantom}]`)
-  assert.ok(open.has("hive_board_bind") === false, "hive_board_bind must NEVER sit on the dormant open surface (ownership stays awakened-only, SNG-038)")
-  // the board census side: exactly the 8 known names, so a renamed/added board
-  // tool must consciously join census+open or accept the mask (bind-style)
+  for (const closed of ["hive_board_bind", "hive_board_assign", "hive_board_close"]) {
+    assert.ok(!open.has(closed), `${closed} must NEVER sit on the dormant open surface (ownership-state verbs stay awakened-only, SNG-038; close joins them WI-124)`)
+  }
+  // the board census side: exactly the 10 known names, so a renamed/added
+  // board tool must consciously join census+open or accept the mask
+  // (bind/assign/close-style).
   const expectedBoard = new Set([
     "hive_board_list",
     "hive_board_search",
     "hive_board_read",
     "hive_board_bind",
     "hive_board_assign",
+    "hive_board_close",
     "hive_board_create",
     "hive_board_respec",
     "hive_board_retitle",
     "hive_board_tag",
   ])
   assert.deepEqual([...board].sort(), [...expectedBoard].sort(), `board cohort census drifted: [${[...board].sort().join(", ")}]`)
-  // census minus open == exactly { hive_board_bind, hive_board_assign } for
-  // the board family (WI-123 Phase 3): ownership moves — self-bind AND
-  // bind-on-behalf — stay denied to dormant sessions; the management surface
-  // is open, the ownership surface is not.
+  // census minus open == exactly { hive_board_bind, hive_board_assign,
+  // hive_board_close } for the board family (WI-123 Phase 3 + WI-124):
+  // the ownership-STATE verbs — self-bind, bind-on-behalf, and the owner's
+  // done transition — stay denied to dormant sessions; the management
+  // surface is open, the ownership surface is not.
   const maskedBoard = [...expectedBoard].filter((n) => !open.has(n))
-  assert.deepEqual(maskedBoard, ["hive_board_bind", "hive_board_assign"], "bind+assign are the ONLY board tools still denied to dormant sessions")
+  assert.deepEqual(
+    maskedBoard.sort(),
+    ["hive_board_assign", "hive_board_bind", "hive_board_close"],
+    "bind+assign+close are the ONLY board tools still denied to dormant sessions",
+  )
   assert.ok(open.has("hive_board_assign") === false, "hive_board_assign must NEVER sit on the dormant open surface (ownership stays out of the dormant floor)")
 })
 
@@ -293,14 +302,17 @@ test("p2: the helm alias census (HELM_TOOL_ALIASES) == the mechanical rule over 
   const map = collectHelmAliasMap()
   const global = collectGlobalHiveTools()
   const summoned = new Set(collectLifecycleSummons())
-  // DERIVED, not a hard number: the census must cover exactly the global
-  // registrations plus the 10 summoned lifecycle tools, whatever the cohort
-  // grows to (WI-123's peer trio + assign rows kept tripping a pinned 46
-  // while two lanes edit the census in one tree — coverage is the invariant).
+  // DERIVED, not a hard number: the census must cover exactly every GLOBAL
+  // registration plus every summons, whatever the cohort grows to (WI-123's
+  // peer trio + assign rows kept tripping a pinned 46 while two lanes edit
+  // the census in one tree — coverage is the invariant). WI-124: the sets
+  // OVERLAP by one name — hive_board_close is both the /board-close summon
+  // tool AND a standing global census tool — so the size equality became a
+  // set union (each name still needs exactly one map row).
   assert.ok(map.size >= 46, `census at least the 46 baseline pairs, got ${map.size}: ${[...map.keys()].join(", ")}`)
-  assert.equal(map.size, global.size + summoned.size, `census must cover every global tool + every summon (got ${map.size} vs ${global.size} global + ${summoned.size} summoned)`)
+  const union = [...new Set([...global, ...summoned])].sort()
   const keys = new Set(map.keys())
-  const missing = [...global].concat([...summoned]).filter((n) => !keys.has(n))
+  const missing = union.filter((n) => !keys.has(n))
   const phantom = [...keys].filter((n) => !global.has(n) && !summoned.has(n))
   assert.deepEqual({ missing, phantom }, { missing: [], phantom: [] },
     `alias census out of sync with registrations — missing: [${missing}], aliases without registrations: [${phantom}]`)
@@ -325,10 +337,13 @@ test("p2: per-package alias tables == the 26 global pairs they register (parked 
   const tables = collectPackageAliasTables()
   const summoned = new Set(collectLifecycleSummons())
   const global = collectGlobalHiveTools()
-  // No per-package table may carry a summon: summoned aliases derive from the
-  // census map inside registerLifecycleTool (never global, never denied).
-  const summonedInTables = [...tables.keys()].filter((n) => summoned.has(n))
-  assert.deepEqual(summonedInTables, [], "summoned pairs must not appear in package alias tables")
+  // No per-package table may carry a SUMMON-ONLY tool: summoned aliases
+  // derive from the census map inside registerLifecycleTool (never global,
+  // never denied). WI-124: hive_board_close is BOTH (summon + standing
+  // census tool) — it is a global registration, so it belongs in the board
+  // table; only summon-only names are phantom there.
+  const summonedOnlyInTables = [...tables.keys()].filter((n) => summoned.has(n) && !global.has(n))
+  assert.deepEqual(summonedOnlyInTables, [], "summon-only pairs must not appear in package alias tables")
   // The tables must cover exactly the global pairs they own (26 of the 40 +
   // WI-123's 3 peer pairs — evolution's own 13 live in the census map).
   const tableKeys = new Set(tables.keys())
