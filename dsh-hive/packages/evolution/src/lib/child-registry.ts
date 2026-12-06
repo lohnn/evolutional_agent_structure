@@ -1,6 +1,25 @@
 import fs from "fs"
 import path from "path"
 
+import {
+  // re-exported as-is: the read half lives in @hive/dsh-board (WI-124) —
+  // the handover checklist composes on BOTH close paths and the board
+  // cannot import this package. This module keeps the write half (update,
+  // don/archive/restore, the peer verb set) + the audit JSONL.
+  childrenLedgerPath,
+  normaliseWiId,
+  readChildrenLedger,
+  childrenOfWi,
+  type ChildLifecycle,
+  type ChildRecord,
+  type ChildrenLedger,
+  type CrewKind,
+  type HatDonVia,
+  type WornHat,
+} from "@hive/dsh-board/lib/child-registry-read"
+
+export * from "@hive/dsh-board/lib/child-registry-read"
+
 /**
  * WI-122 — the child registry: the durable metadata ledger for HIVE children
  * (the dispatch roster's lifecycle + task/hat binding layer).
@@ -30,92 +49,21 @@ import path from "path"
  * `hive-children.json`: it is the crew address book, and renaming would
  * orphan every deployed install.
  *
- * Layout mirrors the awaken ledger's IO conventions exactly (an
- * `<directory>/.helm/agents/hive-children.json` JSON file, tolerant
- * fall-back-to-empty reads, mkdir -p + pretty-printed write. The audit trail
- * (`hive-children-audit.jsonl`) mirrors hive_retire's append-only JSONL:
- * every dispatch-binding, don, archive and restore event lands there.
+ * WI-124 — the READ half (row shapes, ledger path, tolerant ledger read,
+ * childrenOfWi) is re-exported from @hive/dsh-board/lib/child-registry-read.js
+ * (`export *` above), so the board's own handover-composing close tool reads
+ * the ledger ONE way. This file keeps the writes, which are HIVE-station
+ * concerns: register/don/archive/restore, the peer address book, and the
+ * audit trail (`hive-children-audit.jsonl`) — mirrors hive_retire's
+ * append-only JSONL: every dispatch-binding, don, archive and restore event
+ * lands there.
  */
-
-export type ChildLifecycle = "active" | "archived"
-export type HatDonVia = "dispatch" | "self" | "steered"
-/** WI-123 — what the row binds: a dispatched subagent child, or a top-level peer session. */
-export type CrewKind = "child" | "peer"
-
-export interface WornHat {
-  hat: string
-  /** The hat revision at the moment of donning — the "ingested" marker. */
-  revAtDon: number
-  at: string
-  via: HatDonVia
-}
-
-export interface ChildRecord {
-  childId: string
-  /** The dispatch address the label is prefixed by ("capability/x", "builtin/y", role preset). */
-  address?: string
-  label?: string
-  parentSessionId?: string
-  shape?: "resident" | "one-shot"
-  /** The privileged caller identity the hivemind mailbox addresses (the child's agent id or a capability name). */
-  mail?: string
-  /**
-   * WI-123 — the row's crew kind. Absent = "child" (every pre-WI-123 row).
-   * "peer" marks a TOP-LEVEL session spawned by helm_peer_spawn (driven via
-   * ctx.agents, not the subagent runtime).
-   */
-  kind?: CrewKind
-  /** WI-123 (peers) — the agent preset the peer session was composed with. */
-  preset?: string
-  /** The bound work item, normalised ("WI-012") — the 1:1 task binding. */
-  wi?: string
-  hats: WornHat[]
-  state: ChildLifecycle
-  dispatchedAt: string
-  archivedAt?: string
-  archivedBy?: string
-  archiveReason?: string
-  restoredAt?: string
-}
-
-export interface ChildrenLedger {
-  v: 1
-  children: Record<string, ChildRecord>
-}
-
-export function childrenLedgerPath(directory: string): string {
-  return path.join(directory, ".helm", "agents", "hive-children.json")
-}
 
 export function childrenAuditPath(directory: string): string {
   return path.join(directory, ".helm", "agents", "hive-children-audit.jsonl")
 }
 
-/** Board-grammar WI normalisation (case + zero-padding forgiving), shared with the dispatch param. */
-export function normaliseWiId(raw: string | undefined): string | undefined {
-  if (typeof raw !== "string") return undefined
-  const m = raw.trim().toUpperCase().match(/^WI-(\d+)$/)
-  if (!m) return undefined
-  return `WI-${String(parseInt(m[1]!, 10)).padStart(3, "0")}`
-}
-
 const WI_DISPLAY_PATTERN = /^WI-\d+$/
-
-/** Tolerant read: any parse failure degrades to a fresh empty ledger. */
-export function readChildrenLedger(directory: string): ChildrenLedger {
-  try {
-    const raw = JSON.parse(fs.readFileSync(childrenLedgerPath(directory), "utf8"))
-    if (raw && typeof raw === "object" && raw.children && typeof raw.children === "object" && raw.children !== null) {
-      return { v: 1, children: raw.children as Record<string, ChildRecord> }
-    }
-    return { v: 1, children: {} }
-  } catch {
-    // A FRESH object every time: callers mutate the returned ledger in place
-    // (updateChild), and a shared module-level constant would leak state
-    // across directories and reads (caught by wi-122-child-registry tests).
-    return { v: 1, children: {} }
-  }
-}
 
 export function writeChildrenLedger(directory: string, ledger: ChildrenLedger): void {
   const file = childrenLedgerPath(directory)
@@ -474,16 +422,6 @@ export function appendPeerMailAudit(directory: string, input: { sessionId: strin
     by: input.by,
     detail: { mailFrom: input.mailFrom, delivered: input.delivered, ...(input.file ? { file: input.file } : {}) },
   })
-}
-
-/** Children bound to a work item, active first, then by dispatch time. */
-export function childrenOfWi(directory: string, wi: string): ChildRecord[] {
-  const normalised = normaliseWiId(wi)
-  if (!normalised) return []
-  const ledger = readChildrenLedger(directory)
-  return Object.values(ledger.children)
-    .filter((rec) => rec.wi === normalised)
-    .sort((a, b) => (a.state === b.state ? a.dispatchedAt.localeCompare(b.dispatchedAt) : a.state === "active" ? -1 : 1))
 }
 
 export function isWiId(raw: string | undefined): boolean {

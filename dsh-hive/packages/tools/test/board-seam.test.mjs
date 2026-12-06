@@ -93,6 +93,11 @@ const ownItem = async (sid, title) => {
 
   const out = await complete.execute({ artifact_ids: artId }, execFor("ses_a"))
   check("seam.done-line", String(out).includes(`Board: ${item.id} → done (${drm}, 1 artifact(s) mirrored).`), `done line: ${String(out).split("\n").find((l) => l.includes("Board:"))}`)
+  // WI-122/WI-124: the dream-path close prints the handover advisory TOO —
+  // the same composer the /board-close verdict and the board's close tool
+  // append (the import-direction gap is gone: the checker lives in board).
+  check("seam.advisory-line", String(out).includes(`Handover advisory for ${item.id}`), `advisory line: ${String(out).split("\n").find((l) => l.includes("Handover advisory"))}`)
+  check("seam.advisory-trailer", String(out).includes("(advisory only — the transition proceeded; the checklist is hidden from no one)"), "the advisory trailer sails with the dream close")
   const after = readItem(WS, item.id)
   check("seam.done-status", after.status === "done" && after.dream_id === drm, `status=${after.status} dream_id=${after.dream_id}`)
 

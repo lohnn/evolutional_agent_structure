@@ -1,10 +1,41 @@
 import fs from "fs"
 import path from "path"
 
+import {
+  // re-exported as-is: the read half lives in @hive/dsh-board (WI-124) —
+  // ONE parser, two close paths; this module keeps the write half + the
+  // writer-facing helpers next to the helm_hat_* tools.
+  hatsDir,
+  isHatId,
+  normaliseHatId,
+  readHat,
+  renderHatFrontmatter,
+  hatFilePath,
+  type HatFrontmatter,
+  type HatRead,
+} from "@hive/dsh-board/lib/hat-read"
+
+export {
+  HATS_DIRNAME,
+  hatsDir,
+  hatFilePath,
+  isHatId,
+  normaliseHatId,
+  parseHatFile,
+  readHat,
+  renderHatFrontmatter,
+  type HatFrontmatter,
+  type HatRead,
+} from "@hive/dsh-board/lib/hat-read"
+
 /**
  * WI-122 — the hat store: shared role dossiers with CAS revision control.
+ * WI-124 — the READ half (frontmatter render/parse + readHat) lives in
+ * @hive/dsh-board/lib/hat-read.js (re-exported below) so the handover
+ * checklist — composed on BOTH close paths, /board-close and the board's
+ * hive_board_close tool — can read the store without importing this package.
+ * This module keeps the CAS write + the writer-facing summary surface.
  *
- * A hat is one markdown dossier per domain at `<directory>/.helm/hats/<id>.md`.
  * The TOOL owns the frontmatter (metadata block); writers own only the body —
  * every write passes the new body text plus `expectedRevision`, the revision
  * the write is based on:
@@ -40,27 +71,6 @@ import path from "path"
  * edit of a hat file must bump `revision:` itself (the store cannot detect a
  * same-revision hand edit; the tools print the advisory).
  */
-
-export const HATS_DIRNAME = "hats"
-
-export interface HatFrontmatter {
-  hat: string
-  title: string
-  revision: number
-  updated: string
-  writers: string[]
-}
-
-export interface HatRead extends HatFrontmatter {
-  file: string
-  /** The dossier prose — everything after the frontmatter block, trimmed. */
-  body: string
-  /**
-   * True when the frontmatter is missing or malformed — the file is shown,
-   * the report names it, and the next CAS write REBUILDS the metadata block.
-   */
-  malformed?: boolean
-}
 
 export interface HatSummary {
   id: string
@@ -100,102 +110,9 @@ export type HatWriteResult =
   | { ok: true; hatId: string; revision: number; file: string }
   | { ok: false; reason: "bad-id" | "bad-body" | "not-found" | "exists" | "stale" | "io"; message: string }
 
-const HAT_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/
 const MAX_BODY_BYTES = 128 * 1024
 const MAX_TITLE_BYTES = 200
 const WRITER_HISTORY_MAX = 8
-
-export function hatsDir(directory: string): string {
-  return path.join(directory, ".helm", HATS_DIRNAME)
-}
-
-function hatFile(directory: string, id: string): string {
-  return path.join(hatsDir(directory), `${id}.md`)
-}
-
-/** Normalise a user-typed hat id: trim, strip a .md suffix, lowercase. */
-export function normaliseHatId(id: string): string {
-  return String(id ?? "").trim().replace(/\.md$/i, "").toLowerCase()
-}
-
-export const isHatId = (id: string): boolean => HAT_ID_PATTERN.test(id)
-
-// ── frontmatter (regex-line style — no YAML dependency) ──────────────────────
-
-export function renderHatFrontmatter(fm: HatFrontmatter): string {
-  const lines = [
-    "---",
-    `hat: ${fm.hat}`,
-    `title: ${fm.title}`,
-    `revision: ${fm.revision}`,
-    `updated: ${fm.updated}`,
-    "writers:",
-    ...fm.writers.map((w) => `  - ${w}`),
-    "---",
-  ]
-  return `${lines.join("\n")}\n`
-}
-
-/**
- * Parse one hat file. Tolerant: a malformed frontmatter block still returns
- * the body with `malformed: true` (and a zero revision, so the file can only
- * be re-based via expectedRevision 0 — a deliberate safety property: a
- * corrupted metadata block cannot silently claim a revision it never had).
- */
-export function parseHatFile(id: string, filePath: string, raw: string): HatRead {
-  const m = raw.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?/)
-  if (!m) {
-    return { hat: id, title: id, revision: 0, updated: "", writers: [], file: filePath, body: raw.trim(), malformed: true }
-  }
-  let hat = id
-  let title = ""
-  let revision = 0
-  let updated = ""
-  const writers: string[] = []
-  let currentList: string[] | undefined
-  for (const line of m[1]!.split(/\r?\n/)) {
-    const listMatch = line.match(/^\s+-\s+(.*)$/)
-    if (listMatch) {
-      currentList?.push(listMatch[1]!.trim())
-      continue
-    }
-    currentList = undefined
-    const kv = line.match(/^([A-Za-z][A-Za-z0-9_-]*):\s*(.*)$/)
-    if (!kv) continue
-    const [, key, value] = kv as unknown as [string, string, string]
-    if (key === "hat") { hat = value.trim(); currentList = undefined }
-    else if (key === "title") { title = value.trim(); currentList = undefined }
-    else if (key === "revision") { const n = parseInt(value.trim(), 10); if (Number.isFinite(n)) revision = n; currentList = undefined }
-    else if (key === "updated") { updated = value.trim(); currentList = undefined }
-    else if (key === "writers") { currentList = writers }
-  }
-  const body = raw.slice(m[0].length).trim()
-  return {
-    hat,
-    title: title || id,
-    revision,
-    updated,
-    writers: writers.filter((w) => w !== ""),
-    file: filePath,
-    body,
-    ...(m[1]!.length === 0 ? { malformed: true } : {}),
-  }
-}
-
-// ── reads ─────────────────────────────────────────────────────────────────────
-
-export function readHat(directory: string, rawId: string): HatRead | undefined {
-  const id = normaliseHatId(rawId)
-  if (!isHatId(id)) return undefined
-  const file = hatFile(directory, id)
-  let raw: string
-  try {
-    raw = fs.readFileSync(file, "utf8")
-  } catch {
-    return undefined
-  }
-  return parseHatFile(id, file, raw)
-}
 
 function excerptOf(body: string): string {
   const firstPara = body.split(/\n\s*\n/).find((p) => p.trim() !== "") ?? ""
@@ -321,7 +238,7 @@ export function writeHat(directory: string, rawId: string, input: HatWriteInput)
     updated: now,
     writers: [...prevWriters, `${writer}: ${note || `(revision ${currentRev} → ${toRev})`}`],
   }
-  const file = hatFile(directory, id)
+  const file = hatFilePath(directory, id)
   const rendered = `${renderHatFrontmatter(fm)}\n${body.trim()}\n`
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true })

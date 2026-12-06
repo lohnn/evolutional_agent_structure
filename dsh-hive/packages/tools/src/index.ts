@@ -33,6 +33,14 @@ import {
   type ResidueKind,
 } from "@hive/dsh-dream-archive"
 import { markItemDoneFromDream } from "@hive/dsh-board/lib/board-transitions"
+// WI-124 — the handover checklist rides the dream close too: the WI-122
+// "dream path closes items without the advisory" gap. The blocker was import
+// direction (this package could not depend on evolution); the checker now
+// lives in the board package (the WI-124 hoist), which this package already
+// consumes through the ./lib subpath — B6's sanctioned seam. Same composer,
+// same text: all three close paths (/board-close, hive_board_close,
+// hive_dream_complete) print ONE advisory shape.
+import { formatHandoverAdvisory, handoverChecklist } from "@hive/dsh-board/lib/handover"
 
 declare module "@deepseek-ai/cordis" {
   interface Context {
@@ -616,6 +624,21 @@ export function apply(ctx: DreamToolsCtx) {
               lines.push(
                 `  Board: ${promo.item.id} → done (${promo.action === "redefined" ? "re-stamped from " : ""}${dreamId}, ${promo.item.artifacts.length} artifact(s) mirrored).`
               )
+              // WI-122/WI-124 — the handover advisory on the dream-path close
+              // (advisory-with-log, never a gate): composed by the same
+              // checker the /board-close verdict and the board's close tool
+              // append. Best-effort inside the same try: a checklist read
+              // failure is a lost paragraph, never a failed dream.
+              try {
+                lines.push(
+                  `  ${formatHandoverAdvisory(handoverChecklist(boardDirectory, promo.item.id))}`
+                    .split("\n")
+                    .map((l, i) => (i === 0 ? l : `  ${l}`))
+                    .join("\n"),
+                )
+              } catch {
+                // the advisory is a courtesy surface; the transition is already recorded
+              }
               log("info", `[dream_complete] board ${promo.action}`, { itemID: promo.item.id, dreamId, caller })
             } else if (promo.ok && promo.action === "skipped-pre-compaction") {
               lines.push(
