@@ -518,7 +518,7 @@ KIT_TARBALLS=(
   hive-dsh-agents-0.0.11.tgz
   hive-dsh-board-0.1.19.tgz
   hive-dsh-dream-archive-0.0.6.tgz
-  hive-dsh-evolution-0.0.17.tgz
+  hive-dsh-evolution-0.0.18.tgz
   hive-dsh-helm-0.0.9.tgz
   hive-dsh-hivemind-0.0.7.tgz
   hive-dsh-painpoints-0.0.7.tgz
@@ -590,7 +590,7 @@ if [ "$HAS_KIT_TARBALLS" = "1" ] && [ "${DSH_HIVE_GIT_MODE:-0}" != "1" ]; then
     file:./hive-dsh-agents-0.0.11.tgz
     file:./hive-dsh-board-0.1.19.tgz
     file:./hive-dsh-dream-archive-0.0.6.tgz
-    file:./hive-dsh-evolution-0.0.17.tgz
+    file:./hive-dsh-evolution-0.0.18.tgz
     file:./hive-dsh-helm-0.0.9.tgz
     file:./hive-dsh-hivemind-0.0.7.tgz
     file:./hive-dsh-painpoints-0.0.7.tgz

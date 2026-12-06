@@ -67,7 +67,7 @@ archives=(
   hive-dsh-agents-0.0.11.tgz
   hive-dsh-board-0.1.19.tgz
   hive-dsh-dream-archive-0.0.6.tgz
-  hive-dsh-evolution-0.0.17.tgz
+  hive-dsh-evolution-0.0.18.tgz
   hive-dsh-helm-0.0.9.tgz
   hive-dsh-hivemind-0.0.7.tgz
   hive-dsh-painpoints-0.0.7.tgz
