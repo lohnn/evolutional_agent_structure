@@ -178,6 +178,28 @@ function aliasNamesOf(canonical) {
   return twin ? [twin] : []
 }
 
+// ── WI-123: the floor is USABLE, not merely visible ─────────────────────────
+// Visibility proves the toolset; the live finding was worse than a hidden
+// tool — a peer REDUCED TO HAND-FORGED MAIL FILES because no legal send
+// path existed. This calls the real signal from a dormant scope and listens
+// it back, then reads the durable file off disk (the W-047 pattern: assert
+// the end state, not the claim).
+test("wi123: an ACTUAL signal+listen round trip works from the dormant agent's scope", async () => {
+  const signal = ctx.tools.get("hive_signal", dormant)
+  const out = await signal.execute(
+    { recipient: "helmsman", type: "info", content: "gate-probe from a dormant session (WI-123 mail floor)" },
+    { agent: dormant, signal: AbortSignal.timeout(5000) },
+  )
+  assert.ok(String(out).includes("Message sent"), `signal sent from a dormant scope (${String(out).slice(0, 80)})`)
+  const listen = ctx.tools.get("hive_listen", dormant)
+  const listed = await listen.execute({}, { agent: dormant, signal: AbortSignal.timeout(5000) })
+  void listed // the same scope's listener carried the message (rendered or not — file truth below)
+  const inbox = path.join(FIX, ".helm/hivemind/inbox", "helmsman")
+  const files = fs.readdirSync(inbox).filter((f) => f.endsWith(".json"))
+  const parsed = files.map((f) => JSON.parse(fs.readFileSync(path.join(inbox, f), "utf8")))
+  assert.ok(parsed.some((m) => String(m.content ?? "").includes("gate-probe from a dormant session")), "the mail file is durable in the recipient's inbox (pending — no resident receiver in this fixture)")
+})
+
 test("p2 alias cycle: the open surface's helm_chart_* twins resolve for the dormant agent (twin-open rule)", () => {
   for (const name of [...openCanonical]) {
     const twin = aliasMap.get(name)

@@ -25,9 +25,9 @@ implementation checklist. Each decision names its test story.
 | `assets/doctrine.md` standing section (order 55) | 10.5 KB | ~2.6K |
 | **Total awakened standing surface** | | **~13–15K/turn** |
 
-The dormant gate keeps the 7 board discovery/authoring tools open
-(`HIVE_DORMANT_OPEN_TOOLS`), so dormancy is not free either — but the delta
-at flip is ~20 tools + doctrine.
+The dormant gate keeps the 7 board discovery/authoring tools plus the
+signal/listen mail floor open (`HIVE_DORMANT_OPEN_TOOLS`), so dormancy is
+not free either — but the delta at flip is ~20 tools + doctrine.
 
 ### Recurring bleed: dream recall before every delegation
 
