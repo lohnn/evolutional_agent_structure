@@ -186,7 +186,7 @@ export function apply(ctx: GateCtx) {
       const known = (() => {
         try {
           if (RESERVED_TRANSPORT_TOOLS.includes(execution.name)) return true
-          if (ctx.tools.definitions().some((def) => def.name === execution.name)) return true
+          if (ctx.tools.getAll().some((def) => def.name === execution.name)) return true
           if (execution.agent === undefined) return true
           return ctx.tools.get(execution.name, execution.agent) !== undefined
         } catch {
@@ -213,7 +213,7 @@ export function apply(ctx: GateCtx) {
     // §2.3.2: deny SUBTRACTS from the live global census — never names scoped
     // tools, never names reserved transports (restrict() would throw and the
     // throw would kill publication with the wrong diagnosis).
-    const globalNames = ctx.tools.definitions().map((def) => def.name as string)
+    const globalNames = ctx.tools.getAll().map((def) => def.name as string)
     const deny = computeRoleDenySet(role, globalNames)
     // §2.3.2: restriction applies to global visibility AND execution.
     const restriction = agent.ctx.tools.restrict({ deny })
@@ -405,7 +405,7 @@ export function apply(ctx: GateCtx) {
   // this too via the registry's recompose). Recompute every tracked role
   // agent's deny set; install-new-before-lift-old; no-op on equal sets.
   ctx.on("tools/change", (): undefined => {
-    const globalNames = ctx.tools.definitions().map((def) => def.name as string)
+    const globalNames = ctx.tools.getAll().map((def) => def.name as string)
     for (const [sessionId, state] of [...tracked.entries()]) {
       const deny = computeRoleDenySet(state.role, globalNames)
       if (deny.length === state.deny.length && deny.every((name) => state.deny.includes(name))) continue

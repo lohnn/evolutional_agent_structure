@@ -9,7 +9,7 @@
  * no path may fail open. The tools runtime here faithfully mocks the dsh-tools
  * semantics the gate leans on (restrict validates names and intersects; scoped
  * registrations stay visible and exempt from restrict; guards are monotonic
- * and deny execution; host-view definitions()). The real-composition census
+ * and deny execution; host-view getAll()). The real-composition census
  * (§6.1.4) and live negative censuses (§6.2) are separate legs.
  */
 
@@ -59,8 +59,8 @@ function makeToolsRuntime() {
     guardCount(sessionId) {
       return (guards.get(sessionId) ?? []).length
     },
-    /** HOST-side global view — what ctx.tools.definitions() returns to the gate. */
-    definitions() {
+    /** HOST-side global view — what ctx.tools.getAll() returns to the gate. */
+    getAll() {
       return [...globals.values()]
     },
     /** Agent-scoped visible definitions (restrictions intersect; scoped defs
@@ -594,14 +594,14 @@ test("agent-owned registration outside the allowed set is adjudicated as a real 
 
 test("census-read failure falls back to the role-policy refusal (fail-closed wording)", async () => {
   const { tools, agent, guard } = await handsRig()
-  const orig = tools.definitions
-  tools.definitions = () => { throw new Error("census exploded") }
+  const orig = tools.getAll
+  tools.getAll = () => { throw new Error("census exploded") }
   tools.get = () => { throw new Error("scope view exploded") }
   try {
     const verdict = guard({ name: makeCorruptedName(900), agent })
     assert.match(verdict?.reason ?? "", /is not in the "hands" role preset/, "unreadable registry → role authority, still a refusal")
   } finally {
-    tools.definitions = orig
+    tools.getAll = orig
   }
 })
 

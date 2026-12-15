@@ -56,11 +56,10 @@ fs.mkdirSync(path.join(FIX, ".helm/agents/capabilities"), { recursive: true })
 
 const ctx = new Context()
 const { createRequire } = await import("node:module")
-// Resolve every dsh service from the PINNED web-profile store (0.2.2-rc.2):
-// the profile's top-level hoist can carry a STALE dsh-tools (0.1.6-alpha.1)
-// whose ToolsService lacks definitions() — the store path is corridor truth.
-const WEBAPP_ROOT = "/root/.local/share/pnpm/store/v11/links/@deepseek-ai/dsh-web-app/0.2.2-rc.2/8ea328560c227e75055bbfc9ecb3cd63f8ba08c6f4a4d79ad5a4c45191ff119b/node_modules/@deepseek-ai/dsh-web-app"
-const reqWeb = createRequire(path.join(WEBAPP_ROOT, "package.json"))
+// Resolve every dsh service from THIS package's pinned corridor (0.3.0-rc.2):
+// a profile hoist can carry a STALE dsh-tools whose ToolsService lacks
+// getAll() — the workspace resolution is corridor truth.
+const reqWeb = createRequire(path.join(HERE, "..", "package.json"))
 const SPMod = reqWeb("@deepseek-ai/dsh-system-prompt")
 const SP = SPMod.default ?? SPMod.SystemPrompt
 const ToolsMod = reqWeb("@deepseek-ai/dsh-tools")
@@ -69,9 +68,14 @@ const CmdMod = reqWeb("@deepseek-ai/dsh-commands")
 const Commands = CmdMod.default ?? CmdMod.CommandRuntime
 const SubMod = reqWeb("@deepseek-ai/dsh-subagent")
 const Subagents = SubMod.default ?? SubMod.SubagentRuntime
+// The 0.3.0 corridor's root-registry rules: getAll()/get() read the selected
+// root, and the shipped base bundle mounts the native one. Do the same here.
+const RegMod = reqWeb("@deepseek-ai/dsh-tool-registry-native")
+const NativeToolRegistry = RegMod.default ?? RegMod.NativeToolRegistry
 
 new SP(ctx, { includeHarnessIdentity: true, includeRuntimeContext: false, persona: "gate" })
 new Tools(ctx, {})
+ctx.tools.setRoot(new NativeToolRegistry(ctx))
 new Commands(ctx, {})
 new Subagents(ctx, {})
 new FakeAgentPresets(ctx)
@@ -97,7 +101,7 @@ ctx.plugin(Evolution, { directory: FIX })
 await new Promise((r) => setTimeout(r, 120))
 
 // Precondition snapshot: what this composition really registered globally.
-const GLOBAL = new Set(ctx.tools.definitions().map((d) => d.name))
+const GLOBAL = new Set(ctx.tools.getAll().map((d) => d.name))
 const CHART = ["hive_board_list", "hive_board_search", "hive_board_read"]
 // WI-123 Phase 3: the chart splits into manage (Helmsman routes/spez —
 // carries it) and ownership (bind/assign — bosuns own; the Helmsman never

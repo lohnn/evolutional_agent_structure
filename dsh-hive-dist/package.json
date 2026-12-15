@@ -15,7 +15,7 @@
     "dsh-berget-usage": "file:./dsh-berget-usage-0.2.3.tgz",
     "dsh-provider-usage": "file:./dsh-provider-usage-0.1.4.tgz",
     "dsh-web-search-searxng": "file:./dsh-web-search-searxng-0.5.6.tgz",
-    "@deepseek-ai/cordis": "^4.1.0",
+    "@deepseek-ai/cordis": "^4.2.0",
     "@deepseek-ai/schemastery": "^3.19.0",
     "@deepseek-ai/dsh-agent": "0.2.2-rc.1",
     "@deepseek-ai/dsh-agent-preset-registry": "0.2.2-rc.1",
