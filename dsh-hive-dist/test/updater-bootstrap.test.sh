@@ -64,18 +64,18 @@ DSH_HIVE_RAW="https://example.test/evolutional_agent_structure" \
 "$KIT/dsh-hive-update.sh" "$PROFILE" > "$ROOT/updater.log"
 
 archives=(
-  hive-dsh-agents-0.0.10.tgz
-  hive-dsh-board-0.1.17.tgz
-  hive-dsh-dream-archive-0.0.5.tgz
-  hive-dsh-evolution-0.0.13.tgz
-  hive-dsh-helm-0.0.6.tgz
-  hive-dsh-hivemind-0.0.6.tgz
-  hive-dsh-painpoints-0.0.6.tgz
-  hive-dsh-tools-0.0.7.tgz
-  dsh-berget-refresh-0.1.5.tgz
-  dsh-berget-usage-0.2.2.tgz
-  dsh-provider-usage-0.1.3.tgz
-  dsh-web-search-searxng-0.5.5.tgz
+  hive-dsh-agents-0.0.12.tgz
+  hive-dsh-board-0.1.20.tgz
+  hive-dsh-dream-archive-0.0.7.tgz
+  hive-dsh-evolution-0.0.19.tgz
+  hive-dsh-helm-0.0.10.tgz
+  hive-dsh-hivemind-0.0.8.tgz
+  hive-dsh-painpoints-0.0.8.tgz
+  hive-dsh-tools-0.0.10.tgz
+  dsh-berget-refresh-0.1.7.tgz
+  dsh-berget-usage-0.2.4.tgz
+  dsh-provider-usage-0.1.5.tgz
+  dsh-web-search-searxng-0.5.7.tgz
 )
 
 for archive in "${archives[@]}"; do

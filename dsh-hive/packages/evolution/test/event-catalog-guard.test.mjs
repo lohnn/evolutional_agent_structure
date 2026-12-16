@@ -43,6 +43,15 @@ const SRC_DIR = fileURLToPath(new URL("../src", import.meta.url))
 const LISTENED_EVENTS_ALLOWLIST = [
   "agent/created",
   "agent/disposed",
+  // WI-123 Phase 2 — the peer-mail wake. NOT a dsh-runtime event: it is the
+  // hivemind plugin's own published event (declared in the @hive/dsh-hivemind
+  // Events augmentation — src/index.ts:69
+  // `"hivemind/message"(msg: HiveMessage, filename: string): void` — and
+  // emitted on the root context by its send path). Those two are the only
+  // in-repo sites; the guard's rule still applies: bound names must point at
+  // a REAL publisher, and the peer wake's publisher is re-derivable from the
+  // hivemind package sources above.
+  "hivemind/message",
   // Re-derived against the pinned corridor (0.2.2-rc.2) per clause (c):
   // `@deepseek-ai/dsh-agent-preset-registry` ships the event in its Events
   // augmentation (lib/types/types.d.ts: `'agent-preset/selected'(sessionId:

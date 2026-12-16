@@ -131,6 +131,16 @@ function collectBoardCohortTools() {
   return names
 }
 
+/** The defineTool registrations of ONE package (source-truth membership check for the open surface). */
+function collectPackageTools(pkg) {
+  const names = new Set()
+  walkTs(path.join(MONOREPO, "packages", pkg, "src"), (file) => {
+    const text = fs.readFileSync(file, "utf8")
+    for (const m of text.matchAll(/defineTool\(\{\s*name:\s*"(hive_[a-z0-9_]+)"/g)) names.add(m[1])
+  })
+  return names
+}
+
 test("globally registered hive_* tools across the cohort == the deny mask base (HIVE_TOOL_NAMES)", () => {
   const registered = collectGlobalHiveTools()
   const masked = collectDenyMask()
@@ -145,8 +155,14 @@ test("globally registered hive_* tools across the cohort == the deny mask base (
 })
 
 // WI-066: the dormant OPEN surface — exact membership pinned, subset of both
-// the census and the board's real registrations, bind forever excluded.
-test("dormant open surface == the 7 board discovery/authoring tools (exact, no bind)", () => {
+// the census and the registering package's real tools, bind forever excluded.
+// WI-123 adds the MAIL FLOOR (hive_signal/hive_listen, registered by
+// @hive/dsh-hivemind): a session without a working call-home channel is
+// untestable by construction — when the peer gate's role detection missed
+// (cold resume without a preset remount), the masked signal was the SECOND
+// failure stacked on the first, and the only escape was hand-forging mail
+// files on disk. The floor makes the channel structurally unmaskable.
+test("dormant open surface == 7 board discovery/authoring tools + the 2-mail floor (exact, no bind)", () => {
   const open = collectOpenSurface()
   assert.deepEqual(
     [...open].sort(),
@@ -158,39 +174,65 @@ test("dormant open surface == the 7 board discovery/authoring tools (exact, no b
       "hive_board_retitle",
       "hive_board_search",
       "hive_board_tag",
+      "hive_listen",
+      "hive_signal",
     ],
     `HIVE_DORMANT_OPEN_TOOLS drifted — got [${[...open].sort().join(", ")}]. ` +
-      `The dormant surface is the board's discovery/authoring half ONLY; touching it is a WI-066-level decision.`
+      `The dormant surface is the board's discovery/authoring half PLUS the WI-123 mail floor (signal+listen); touching either half is a conscious decision.`
   )
-  assert.equal(open.size, 7, `expected exactly 7 open tools, found ${open.size}`)
+  assert.equal(open.size, 9, `expected exactly 9 open tools (7 board + signal + listen), found ${open.size}`)
 })
 
-test("open surface ⊆ census and ⊆ board's defineTool registrations; hive_board_bind stays masked", () => {
+test("open surface ⊆ census and ⊆ its registering package's defineTool registrations; bind stays masked", () => {
   const open = collectOpenSurface()
   const census = collectDenyMask()
   const board = collectBoardCohortTools()
+  const hivemind = collectPackageTools("hivemind")
+  const BOARD_HALF = new Set(["hive_board_list", "hive_board_search", "hive_board_read", "hive_board_create", "hive_board_respec", "hive_board_retitle", "hive_board_tag"])
+  const MAIL_FLOOR = new Set(["hive_signal", "hive_listen"])
+  assert.deepEqual([...open].filter((n) => !BOARD_HALF.has(n) && !MAIL_FLOOR.has(n)).sort(), [],
+    "open surface holds exactly the two pinned halves — a third join requires a new conscious pin")
+  const boardHalf = [...open].filter((n) => BOARD_HALF.has(n))
+  assert.deepEqual(boardHalf.sort(), [...BOARD_HALF].sort(), `board half drifted: [${boardHalf.map((n) => BOARD_HALF.has(n) ? null : n).filter(Boolean)}]`)
+  assert.deepEqual([...open].filter((n) => MAIL_FLOOR.has(n)).sort(), [...MAIL_FLOOR].sort(), "mail floor drifted")
   const notCensused = [...open].filter((n) => !census.has(n))
-  const phantom = [...open].filter((n) => !board.has(n))
-  assert.deepEqual({ notCensused, phantom }, { notCensused: [], phantom: [] },
-    `open surface out of sync — not in HIVE_TOOL_NAMES: [${notCensused}], no defineTool registration in @hive/dsh-board: [${phantom}]`)
-  assert.ok(open.has("hive_board_bind") === false, "hive_board_bind must NEVER sit on the dormant open surface (ownership stays awakened-only, SNG-038)")
-  // the board census side: exactly the 8 known names, so a renamed/added board
-  // tool must consciously join census+open or accept the mask (bind-style)
+  const phantomBoard = [...open].filter((n) => BOARD_HALF.has(n) && !board.has(n))
+  const phantomHivemind = [...open].filter((n) => MAIL_FLOOR.has(n) && !hivemind.has(n))
+  assert.deepEqual(
+    { notCensused, phantomBoard, phantomHivemind },
+    { notCensused: [], phantomBoard: [], phantomHivemind: [] },
+    `open surface out of sync — not in HIVE_TOOL_NAMES: [${notCensused}], no defineTool registration in @hive/dsh-board: [${phantomBoard}], no defineTool registration in @hive/dsh-hivemind: [${phantomHivemind}]`)
+  for (const closed of ["hive_board_bind", "hive_board_assign", "hive_board_close"]) {
+    assert.ok(!open.has(closed), `${closed} must NEVER sit on the dormant open surface (ownership-state verbs stay awakened-only, SNG-038; close joins them WI-124)`)
+  }
+  // the board census side: exactly the 10 known names, so a renamed/added
+  // board tool must consciously join census+open or accept the mask
+  // (bind/assign/close-style).
   const expectedBoard = new Set([
     "hive_board_list",
     "hive_board_search",
     "hive_board_read",
     "hive_board_bind",
+    "hive_board_assign",
+    "hive_board_close",
     "hive_board_create",
     "hive_board_respec",
     "hive_board_retitle",
     "hive_board_tag",
   ])
   assert.deepEqual([...board].sort(), [...expectedBoard].sort(), `board cohort census drifted: [${[...board].sort().join(", ")}]`)
-  // census minus open == exactly { hive_board_bind } for the board family —
-  // the masked remainder of the board cohort is bind and nothing else
+  // census minus open == exactly { hive_board_bind, hive_board_assign,
+  // hive_board_close } for the board family (WI-123 Phase 3 + WI-124):
+  // the ownership-STATE verbs — self-bind, bind-on-behalf, and the owner's
+  // done transition — stay denied to dormant sessions; the management
+  // surface is open, the ownership surface is not.
   const maskedBoard = [...expectedBoard].filter((n) => !open.has(n))
-  assert.deepEqual(maskedBoard, ["hive_board_bind"], "bind is the ONLY board tool still denied to dormant sessions")
+  assert.deepEqual(
+    maskedBoard.sort(),
+    ["hive_board_assign", "hive_board_bind", "hive_board_close"],
+    "bind+assign+close are the ONLY board tools still denied to dormant sessions",
+  )
+  assert.ok(open.has("hive_board_assign") === false, "hive_board_assign must NEVER sit on the dormant open surface (ownership stays out of the dormant floor)")
 })
 
 test("lifecycle summons stay turn-scoped (never globally registered, gated by requireAwake)", () => {
@@ -261,7 +303,7 @@ test("dreamtime partition ⊆ census and disjoint from the dormant open surface"
 
 // TOKEN-ECONOMY D5-B: the HIVEmind standing partition — config-gated
 // (`hivemind: false`) off the TOP-LEVEL surface; children keep it by lineage.
-test("hivemind partition == the 4 mailbox tools, ⊆ census, disjoint from dormant-open and dispatch tools", () => {
+test("hivemind partition == the 4 mailbox tools, ⊆ census, standing-restricted only beyond the dormant floor", () => {
   const hiv = collectHivemindPartition()
   assert.deepEqual(
     [...hiv].sort(),
@@ -272,8 +314,20 @@ test("hivemind partition == the 4 mailbox tools, ⊆ census, disjoint from dorma
   const open = collectOpenSurface()
   const dreamtime = collectDreamtimePartition()
   const notCensused = [...hiv].filter((n) => !census.has(n))
-  const overlap = [...hiv].filter((n) => open.has(n) || dreamtime.has(n))
-  assert.deepEqual({ notCensused, overlap }, { notCensused: [], overlap: [] })
+  // WI-123: signal + listen JOIN the dormant-open surface (the unmaskable
+  // call-home floor) — they are deliberately in BOTH lists. The dormant floor
+  // and the standing D5-B economy answer different surfaces: the floor holds
+  // pre-awaken (the subject of this test file), the standing mask holds the
+  // AWAKENED top-level surface when a deployment opts out of the mailbox.
+  // The overlap must stay exactly the floor pair; retire/sent stay purely
+  // standing (a dormant session has no outbox worth masking for).
+  const overlapOpen = [...hiv].filter((n) => open.has(n))
+  const overlapDream = [...hiv].filter((n) => dreamtime.has(n))
+  assert.deepEqual(
+    { notCensused, overlapOpen, overlapDream },
+    { notCensused: [], overlapOpen: ["hive_signal", "hive_listen"], overlapDream: [] },
+    "hivemind partition out of sync — the dormant-open overlap must be exactly signal+listen"
+  )
   // The coordinator's dispatch toolset NEVER joins a standing partition — the
   // awakened surface without hivemind must still fully dispatch and steer.
   for (const core of ["hive_dispatch", "hive_send", "hive_children"]) {
@@ -285,13 +339,21 @@ test("hivemind partition == the 4 mailbox tools, ⊆ census, disjoint from dorma
 
 // ── P2 dual-name alias cycle legs ─────────────────────────────────────────────
 
-test("p2: the helm alias census (HELM_TOOL_ALIASES) == the mechanical rule over all 40 names (30 global + 10 summoned)", () => {
+test("p2: the helm alias census (HELM_TOOL_ALIASES) == the mechanical rule over every registered name (global + summoned)", () => {
   const map = collectHelmAliasMap()
   const global = collectGlobalHiveTools()
   const summoned = new Set(collectLifecycleSummons())
-  assert.equal(map.size, 40, `census 40 pairs, got ${map.size}: ${[...map.keys()].join(", ")}`)
+  // DERIVED, not a hard number: the census must cover exactly every GLOBAL
+  // registration plus every summons, whatever the cohort grows to (WI-123's
+  // peer trio + assign rows kept tripping a pinned 46 while two lanes edit
+  // the census in one tree — coverage is the invariant). WI-124: the sets
+  // OVERLAP by one name — hive_board_close is both the /board-close summon
+  // tool AND a standing global census tool — so the size equality became a
+  // set union (each name still needs exactly one map row).
+  assert.ok(map.size >= 46, `census at least the 46 baseline pairs, got ${map.size}: ${[...map.keys()].join(", ")}`)
+  const union = [...new Set([...global, ...summoned])].sort()
   const keys = new Set(map.keys())
-  const missing = [...global].concat([...summoned]).filter((n) => !keys.has(n))
+  const missing = union.filter((n) => !keys.has(n))
   const phantom = [...keys].filter((n) => !global.has(n) && !summoned.has(n))
   assert.deepEqual({ missing, phantom }, { missing: [], phantom: [] },
     `alias census out of sync with registrations — missing: [${missing}], aliases without registrations: [${phantom}]`)
@@ -316,14 +378,22 @@ test("p2: per-package alias tables == the 26 global pairs they register (parked 
   const tables = collectPackageAliasTables()
   const summoned = new Set(collectLifecycleSummons())
   const global = collectGlobalHiveTools()
-  // No per-package table may carry a summon: summoned aliases derive from the
-  // census map inside registerLifecycleTool (never global, never denied).
-  const summonedInTables = [...tables.keys()].filter((n) => summoned.has(n))
-  assert.deepEqual(summonedInTables, [], "summoned pairs must not appear in package alias tables")
-  // The tables must cover exactly the global pairs they own (total 26 of the
-  // 30 global registrations — evolution's own 4 live in the census map).
+  // No per-package table may carry a SUMMON-ONLY tool: summoned aliases
+  // derive from the census map inside registerLifecycleTool (never global,
+  // never denied). WI-124: hive_board_close is BOTH (summon + standing
+  // census tool) — it is a global registration, so it belongs in the board
+  // table; only summon-only names are phantom there.
+  const summonedOnlyInTables = [...tables.keys()].filter((n) => summoned.has(n) && !global.has(n))
+  assert.deepEqual(summonedOnlyInTables, [], "summon-only pairs must not appear in package alias tables")
+  // The tables must cover exactly the global pairs they own (26 of the 40 +
+  // WI-123's 3 peer pairs — evolution's own 13 live in the census map).
   const tableKeys = new Set(tables.keys())
-  const expectedKeys = [...global].filter((n) => !(["hive_dispatch", "hive_send", "hive_children", "hive_doctrine"].includes(n)))
+  const expectedKeys = [...global].filter((n) => !([
+    "hive_dispatch", "hive_send", "hive_children", "hive_doctrine",
+    "hive_hat_list", "hive_hat_read", "hive_hat_write", "hive_hat_don",
+    "hive_crew_archive", "hive_crew_restore",
+    "hive_peer_spawn", "hive_peer_message", "hive_peers",
+  ].includes(n)))
   const missing = expectedKeys.filter((n) => !tableKeys.has(n))
   const phantom = [...tableKeys].filter((n) => !global.has(n))
   assert.deepEqual({ missing, phantom }, { missing: [], phantom: [] },
@@ -360,5 +430,42 @@ test("p2: every standing-partition name has an alias twin (the expansion is tota
   const hivemind = collectHivemindPartition()
   for (const n of [...dreamtime, ...hivemind]) {
     assert.ok(map.has(n), `${n} must have a helm_* twin in the census map — else the alias leaks past the standing partition`)
+  }
+})
+
+// ── P5 naming consolidation legs (BOSON-VISIBILITY-AND-NAMING-PLAN.md §4) ────
+
+// Freeze (still): every census package must paraphrase BOTH compat notes from
+// the same P5 wording — the canonical spelling is primary on both sides of
+// each pair, and the retirement path is documented where the notes are built.
+const P5_NOTE_MARKERS = ["Canonical HELM name for the legacy", "Legacy compat alias of", "P5 alias retirement", "canonical HELM name is primary"]
+
+test("p5: the compat notes carry the canonical-primary wording + retirement path in every census package", () => {
+  const pkgs = ["evolution", "board", "tools", "hivemind", "painpoints"]
+  for (const pkg of pkgs) {
+    const has = (needle) => {
+      let seen = false
+      walkTs(path.join(MONOREPO, "packages", pkg, "src"), (file) => {
+        if (fs.readFileSync(file, "utf8").includes(needle)) seen = true
+      })
+      return seen
+    }
+    for (const marker of P5_NOTE_MARKERS) {
+      assert.ok(has(marker), `${pkg}: the P5 note wording is missing "${marker}" — the notes drifted across packages`)
+    }
+  }
+})
+
+// Telemetry (move 2 of the retirement path): every census package appends one
+// kind:"tool" record keyed by the INVOKED spelling (exec.name) to the shared
+// .helm/hive-usage.jsonl — the data the retirement release will read.
+test("p5: every census package wires the naming telemetry (kind:tool, exec.name, shared ledger)", () => {
+  const pkgs = ["evolution", "board", "tools", "hivemind", "painpoints"]
+  for (const pkg of pkgs) {
+    let text = ""
+    walkTs(path.join(MONOREPO, "packages", pkg, "src"), (file) => { text += fs.readFileSync(file, "utf8") })
+    for (const needle of [`kind: "tool"`, "exec.name || def.name", "hive-usage.jsonl"]) {
+      assert.ok(text.includes(needle), `${pkg}: naming telemetry leg "${needle}" missing — the retirement release would lose this package's data`)
+    }
   }
 })

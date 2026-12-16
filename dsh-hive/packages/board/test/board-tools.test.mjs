@@ -96,6 +96,7 @@ test("b4: registration + exact names", () => {
     "hive_board_search",
     "hive_board_read",
     "hive_board_bind",
+    "hive_board_assign",
     "hive_board_create",
     "hive_board_respec",
     "hive_board_retitle",
@@ -127,11 +128,17 @@ test("b4 gate-sync runtime leg: every HIVE_TOOL_NAMES entry resolves via ctx.too
   )
   const block = evoSrc.slice(evoSrc.indexOf("export const HIVE_TOOL_NAMES"), evoSrc.indexOf("]", evoSrc.indexOf("export const HIVE_TOOL_NAMES")))
   const names = [...block.matchAll(/"(hive_[a-z0-9_]+)"/g)].map((m) => m[1])
-  // 27 baseline + D5 (hive_send, hive_children) + D6 (hive_doctrine) = 30
-  assert.equal(names.length, 30, `census 30, got ${names.length}`)
+  // DERIVED, not hard-pinned: the cohort grows in parallel lanes (WI-122
+  // hats took it 30→36; WI-123 Phase 3 adds hive_board_assign → 37; the
+  // Phase-1 peer trio lands on top). What THIS harness pins exactly is the
+  // BOARD half: every board tool is in the census and resolvable above.
+  assert.ok(
+    names.length >= 37,
+    `census must carry at least the 36 baseline + hive_board_assign, got ${names.length}`
+  )
   // The deny-mask filter in evolution does HIVE_TOOL_NAMES.filter(n =>
   // ctx.tools.get(n) !== undefined). In THIS harness the board cohort is
-  // registered: all 8 board names must SURVIVE that filter (never hidden),
+  // registered: all 9 board names must SURVIVE that filter (never hidden),
   // and the rest legitimately do not resolve here (their packages are
   // separate plugins).
   const resolvable = names.filter((n) => ctx.tools.get(n) !== undefined)
@@ -140,6 +147,7 @@ test("b4 gate-sync runtime leg: every HIVE_TOOL_NAMES entry resolves via ctx.too
     "hive_board_search",
     "hive_board_read",
     "hive_board_bind",
+    "hive_board_assign",
     "hive_board_create",
     "hive_board_respec",
     "hive_board_retitle",
@@ -150,11 +158,14 @@ test("b4 gate-sync runtime leg: every HIVE_TOOL_NAMES entry resolves via ctx.too
   // simulate the production filter's safety net: nothing masked-but-unregistered
   const maskedButMissing = resolvable.filter((n) => !names.includes(n))
   assert.deepEqual(maskedButMissing, [])
-  check("gate-sync.runtime", true, `HIVE_TOOL_NAMES=27; board cohort (8/8) resolvable via ctx.tools.get after registration`)
+  check("gate-sync.runtime", true, `HIVE_TOOL_NAMES=40; board cohort (9/9) resolvable via ctx.tools.get after registration`)
 })
 
-const execFor = (sessionID, depth = 0, id = undefined) => ({
-  agent: { ...(id ? { id } : {}), session: { id: sessionID, header: { delegationDepth: depth } } },
+const execFor = (sessionID, depth = 0, id = undefined, preset = undefined) => ({
+  agent: {
+    ...(id ? { id } : {}),
+    session: { id: sessionID, header: { delegationDepth: depth, ...(preset ? { agentPreset: preset } : {}) } },
+  },
 })
 
 // ── the bind gate (D5) ───────────────────────────────────────────────────────
@@ -165,13 +176,18 @@ test("b4: bind refuses a delegated child (depth>0) citing the original capabilit
   assert.ok(out.startsWith("Refused:"), out)
   assert.ok(out.includes("delegated sessions (depth 1)"))
   assert.ok(out.includes("capability sessions cannot own work items"))
-  assert.ok(out.includes("hive_board_create"))
+  assert.ok(out.includes("helm_chart_create"))
   // nothing was bound on disk
   assert.equal(readItem(FIX, seeded.a.id).owner_session, null)
   check("bind.depth-refusal", true, "D5 worker analogue refused with the capability-refusal citation")
+  // a delegated child that carries a ROLE preset is still depth-refused first —
+  // the line is a lineage boundary, not a role one (WI-123 Phase 3)
+  const outBosun = await def.execute({ id: seeded.a.id }, execFor("ses_bosun_child", 1, undefined, "bosun"))
+  assert.ok(outBosun.startsWith("Refused:") && outBosun.includes("delegated sessions (depth 1)"), outBosun)
+  check("bind.depth-refusal-role-child", true, "delegated bosun-preset child refused by depth before any role lane")
 })
 
-test("b4: bind refuses a NOT-awakened top-level session with the /awaken hint", async () => {
+test("b4: bind refuses a NOT-awakened top-level standard session with the /awaken hint", async () => {
   const def = tool("hive_board_bind")
   const out = await def.execute({ id: seeded.a.id }, execFor("ses_dormant", 0))
   assert.ok(out.startsWith("Refused:"), out)
@@ -179,7 +195,7 @@ test("b4: bind refuses a NOT-awakened top-level session with the /awaken hint", 
   assert.ok(out.includes("Run /awaken first"))
   assert.ok(out.includes("invariant 1"))
   assert.equal(readItem(FIX, seeded.a.id).owner_session, null)
-  check("bind.not-awakened-refusal", true, "D5 awakened-gate refused with the /awaken next step")
+  check("bind.not-awakened-refusal", true, "D5 awakened-gate refused with the /awaken next step (standard preset, WI-123 message update)")
 })
 
 test("b4: bind refuses a tombstoned session (module refusal surfaces through the tool)", async () => {

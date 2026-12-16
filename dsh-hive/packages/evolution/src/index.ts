@@ -51,7 +51,7 @@ type DispatchChildId = NonNullable<SubagentStartSpec["childId"]>
 /** Tool face a dispatched child is restricted to (0.2.1 ToolRestriction shape). */
 type DispatchToolFilter = { allow?: readonly string[]; deny?: readonly string[] }
 import { createMessage, type ContentBlock } from "@deepseek-ai/dsh-llm"
-import { defineTool, type ParameterSchemaSpec, type ToolDefinition } from "@deepseek-ai/dsh-tools"
+import { defineTool, type ParameterSchemaSpec, type ToolDefinition, type ToolRunContext } from "@deepseek-ai/dsh-tools"
 import type { Agent } from "@deepseek-ai/dsh-agent"
 import { COORDINATOR_DOCTRINE, DORMANT_NOTICE, AWAKEN_BRIEF, REAWAKEN_BRIEF, CAPABILITY_STANDING, DOCTRINE_CHAPTERS, DOCTRINE_CHAPTER_TOPICS } from "./assets.js"
 import { recordAwakened, isAwakened, decideGate } from "./lib/sessions.js"
@@ -69,6 +69,36 @@ import { parseCapabilityPersona, renderAgentCordisYml, type CapabilityPersona } 
 import { resolveCapabilityMaterial } from "./lib/material.js"
 import { pairCapabilityEntries } from "./lib/roster.js"
 import { optionalService } from "./lib/service-optional.js"
+// WI-122 — the bosun-lifecycle seam: the CAS hat store, the child registry
+// (task/hat binding + archive lifecycle ledger) and the read-only handover
+// checklist the board-close path composes its advisory from.
+import {
+  listHats,
+  readHat,
+  writeHat,
+  normaliseHatId,
+  isHatId,
+  type HatSummary,
+} from "./lib/hats.js"
+import {
+  readChildrenLedger,
+  writeChildrenLedger,
+  registerChild,
+  donHat,
+  archiveChild,
+  restoreChild,
+  appendChildAudit,
+  activeWearersOf,
+  normaliseWiId,
+  updateChild,
+  peerByKey,
+  allPeers,
+  registerPeer,
+  appendPeerMailAudit,
+  normaliseMailName,
+  type ChildRecord,
+} from "./lib/child-registry.js"
+import { handoverChecklist, formatHandoverAdvisory } from "./lib/handover.js"
 // Pure HELM role-policy tables (@hive/dsh-helm/roles) — the §2.4 role
 // detection. Import-type-clean discipline does NOT apply here: roles.ts is a
 // monorepo HIVE module (zero runtime @deepseek-ai imports of its own), the
@@ -77,6 +107,9 @@ import { optionalService } from "./lib/service-optional.js"
 // no runtime dsh specifier appears in this module.
 import { isRolePreset } from "@hive/dsh-helm/roles"
 import type {} from "@deepseek-ai/dsh-agent-preset-registry"
+// The hivemind/message event face (the peer-mail wake listener types against
+// it) — type-only: the runtime service is read through optionalService.
+import type {} from "@hive/dsh-hivemind"
 import {
   resolveModelRoute,
   readPresetModelSpec,
@@ -117,6 +150,13 @@ const TEXT_OUT = {
   schema: { type: "string" },
   render: (_args: unknown, value: string): ContentBlock[] => [{ type: "text", text: value }],
 } as const
+
+// WI-122: parameter-schema shorthands for the new hat/crew tools (the same
+// shapes the @hive/dsh-helm seam uses — kept local: one file's worth of sugar,
+// not a new export).
+const reqStr = (description: string) => ({ type: "string", required: true, description } as const)
+const str = (description: string) => ({ type: "string", description } as const)
+const num = (description: string) => ({ type: "number", description } as const)
 
 /**
  * Every capability dispatch child composes THIS preset — explicitly, on every
@@ -193,8 +233,9 @@ export interface CapabilityInfo {
  * - @hive/dsh-painpoints: hive_note_painpoint / hive_painpoints_list /
  *   hive_painpoints_harvest,
  * - @hive/dsh-board: hive_board_list / hive_board_search / hive_board_read /
- *   hive_board_bind / hive_board_create / hive_board_respec /
- *   hive_board_retitle / hive_board_tag (B4; D9/H1: hive_board_start does
+ *   hive_board_bind / hive_board_assign / hive_board_create /
+ *   hive_board_respec / hive_board_retitle / hive_board_tag (B4 + the
+ *   WI-123 Phase-3 assign; D9/H1: hive_board_start does
  *   NOT exist on dsh and is deliberately absent from this census),
  * - this package: hive_dispatch.
  *
@@ -245,6 +286,8 @@ export const HIVE_TOOL_NAMES = [
   "hive_board_search",
   "hive_board_read",
   "hive_board_bind",
+  "hive_board_assign",
+  "hive_board_close",
   "hive_board_create",
   "hive_board_respec",
   "hive_board_retitle",
@@ -254,6 +297,20 @@ export const HIVE_TOOL_NAMES = [
   "hive_send",
   "hive_children",
   "hive_doctrine",
+  "hive_hat_list",
+  "hive_hat_read",
+  "hive_hat_write",
+  "hive_hat_don",
+  "hive_crew_archive",
+  "hive_crew_restore",
+  // WI-123 Phase 1+2 — peer bosuns (top-level sessions) + durable peer mail.
+  // All three stay on the deny side of the dormant gate (spawn/message are
+  // STATION moves like dispatch; the address-book read mirrors hive_children,
+  // which also stays masked while dormant — the dormant floor is the board's
+  // discovery/authoring half only).
+  "hive_peer_spawn",
+  "hive_peer_message",
+  "hive_peers",
 ] as const
 
 /**
@@ -283,17 +340,34 @@ export const HIVE_TOOL_NAMES = [
  * 1:1 work item (board-decisions D6/D8), so there is no pre-awaken use bind
  * could serve — presence would only manufacture failures worse than absence.
  *
+ * THE MAIL FLOOR (WI-123, live finding: peer/wi124-close-verb turn 2,
+ * 2026-12-06): `hive_signal` + `hive_listen` join the open surface. A session
+ * without a working call-home channel is untestable-by-construction — when
+ * the peer gate's role detection missed (cold resume without a preset
+ * remount), the masked signal was the SECOND failure stacked on the first,
+ * and the only escape was hand-forging mail files on disk. The floor makes
+ * the mail channel structurally unmaskable: whatever else the gate decides,
+ * a session can always report, ask, and read its replies. A dormant session
+ * is a legitimately addressable correspondent (peers, user-seeded
+ * questions), and signal/listen carry no ownership or roster powers — the
+ * send is merely a mail file, its receipt a reply into the same unprivileged
+ * session. Only the canonical names sit here; the helm_comms_signal/helm_
+ * comms_listen twins ride the twins' openness via expandWithAliases.
+ *
  * KEEP IN SYNC (same discipline as HIVE_TOOL_NAMES): every name here must be
- * a global defineTool registration in @hive/dsh-board AND a member of
+ * a global defineTool registration in the cohort — the board half by
+ * @hive/dsh-board, the mail floor by @hive/dsh-hivemind — AND a member of
  * HIVE_TOOL_NAMES above (a rename must update both lists in one commit, or
  * the renamed tool silently falls back into the deny mask), and
- * `hive_board_bind` must keep NOT appearing. Guarded by
+ * `hive_board_bind` + `hive_board_assign` must keep NOT appearing (assign is
+ * the WI-123 dispatcher lane — its callers are helm-fluent dispatchers, never
+ * a dormant session; ownership stays out of the dormant floor). Guarded by
  * `test/tool-gate-sync.test.mjs` (mask-vs-cohort leg) and
  * `test/dormant-open-surface.test.mjs` (the runtime leg: real registration,
  * real deny, real lift).
  */
 export const HIVE_DORMANT_OPEN_TOOLS = [
-  // ── @hive/dsh-board (WI-066: discovery + authoring; bind stays masked) ───
+  // ── @hive/dsh-board (WI-066: discovery + authoring; bind+assign masked) ──
   "hive_board_list",
   "hive_board_search",
   "hive_board_read",
@@ -301,6 +375,9 @@ export const HIVE_DORMANT_OPEN_TOOLS = [
   "hive_board_respec",
   "hive_board_retitle",
   "hive_board_tag",
+  // ── @hive/dsh-hivemind (WI-123: the unmaskable call-home floor) ──
+  "hive_signal",
+  "hive_listen",
 ] as const
 
 /**
@@ -391,11 +468,17 @@ export const HELM_TOOL_ALIASES: Readonly<Record<string, string>> = {
   hive_dream_supersede: "helm_dream_supersede",
   hive_dream_mark_stale: "helm_dream_mark_stale",
   hive_dream_detect_duplicates: "helm_dream_detect_duplicates",
-  // ── @hive/dsh-board (8 global) ───────────────────────────────────────────
+  // ── @hive/dsh-board (10 global since WI-124) ─────────────────────────────
+  // WI-124: hive_board_close started life as /board-close's turn-scoped
+  // summon tool and is ALSO the board's standing census tool now — ONE pair,
+  // shared execute; the row below (in the summoned section) keeps serving
+  // both sides, and the board package's own alias table carries the same
+  // spelling.
   hive_board_list: "helm_chart_list",
   hive_board_search: "helm_chart_search",
   hive_board_read: "helm_chart_read",
   hive_board_bind: "helm_chart_bind",
+  hive_board_assign: "helm_chart_assign",
   hive_board_create: "helm_chart_create",
   hive_board_respec: "helm_chart_respec",
   hive_board_retitle: "helm_chart_retitle",
@@ -414,6 +497,22 @@ export const HELM_TOOL_ALIASES: Readonly<Record<string, string>> = {
   hive_send: "helm_crew_send",
   hive_children: "helm_crew_children",
   hive_doctrine: "helm_doctrine",
+  // WI-123 Phase 1+2 — the PEER address book ("peer" joins the domain-word
+  // table as its own family: chart/comms/crew/hat/dream/note/peer). The
+  // station moves (spawn/message) and the roster read keep symmetric
+  // bare-verb twins, exactly like the crew family above.
+  hive_peer_spawn: "helm_peer_spawn",
+  hive_peer_message: "helm_peer_message",
+  hive_peers: "helm_peers",
+  // WI-122 — hats + child lifecycle (the same crew/hat family; the top-level
+  // helm_hat_* slot was unclaimed — helm_dispatch/status/prompt/collect/resume/
+  // cancel are the reserved bare-verb orchestrators, hats/crew-verbs are not).
+  hive_hat_list: "helm_hat_list",
+  hive_hat_read: "helm_hat_read",
+  hive_hat_write: "helm_hat_write",
+  hive_hat_don: "helm_hat_don",
+  hive_crew_archive: "helm_crew_archive",
+  hive_crew_restore: "helm_crew_restore",
   // ── @hive/dsh-evolution (10 summoned, turn-scoped) ───────────────────────
   hive_tick: "helm_tick",
   hive_spawn: "helm_spawn",
@@ -425,6 +524,8 @@ export const HELM_TOOL_ALIASES: Readonly<Record<string, string>> = {
   // that name is TAKEN by the top-level orchestration seam (the helm_status
   // Bosun-status tool) and would throw as a duplicate global registration.
   hive_status: "helm_crew_status",
+  // WI-124: hive_board_close is now BOTH the /board-close summon tool AND a
+  // standing global census tool (@hive/dsh-board) — one pair either way.
   hive_board_close: "helm_chart_close",
   hive_board_release: "helm_chart_release",
   hive_board_reopen: "helm_chart_reopen",
@@ -473,27 +574,73 @@ const expandToolFilter = (f: DispatchToolFilter | undefined): DispatchToolFilter
       }
 
 const HELM_ALIAS_NOTE = (legacy: string): string =>
-  ` [HELM dual-name cycle: legacy "${legacy}" stays live — both names run this same tool until the P5 alias retirement.]`
+  ` [Canonical HELM name for the legacy "${legacy}" spelling — both names run this same tool until the P5 alias retirement (naming frozen now → one telemetry release counts actual tool-name usage → the legacy spelling drops).]`
 
-/** The helm_* alias ToolDefinition twin — spread, never a fork (same schema, renderer, execute). */
-const helmAliasDef = (def: ToolDefinition): ToolDefinition | undefined => {
-  const alias = helmAliasOf(def.name)
-  if (alias === undefined) return undefined
-  return { ...def, name: alias, description: def.description + HELM_ALIAS_NOTE(def.name) }
+/**
+ * P5 naming consolidation — the LEGACY side of the pair documents the twin
+ * too: users of the old spelling must see that the canonical helm_* name is
+ * primary and why both still exist (the retirement path above). Both notes
+ * are pure description text — never behavior.
+ */
+const HELM_LEGACY_NOTE = (canon: string): string =>
+  ` [Legacy compat alias of "${canon}" — the canonical HELM name is primary; both names run this same tool until the P5 alias retirement.]`
+
+/**
+ * P5 naming telemetry — the data source for the retirement release. Every
+ * invocation through a census-wired registration appends ONE fire-and-forget
+ * record `{ kind: "tool", tool: <invoked spelling> }` to the SAME
+ * `.helm/hive-usage.jsonl` ledger the dispatch/settle records already use, so
+ * one telemetry release learns which of the two spellings the models actually
+ * call. The name comes from `exec.name` — THE INVOKED spelling, the same
+ * derivation the armed line and WI-074 already use — because both twin defs
+ * share ONE wrapped execute by reference (the wrapper wraps once, before the
+ * alias twin is derived). Appends BEFORE the body runs (every call counts,
+ * even a refused one) and never blocks or breaks a call: a failed append is a
+ * lost telemetry line, nothing else.
+ */
+const withToolUsage = (def: ToolDefinition, usage?: UsageLog): ToolDefinition => {
+  if (usage === undefined) return def
+  return {
+    ...def,
+    execute: (args: unknown, exec: ToolRunContext) => {
+      usage.append({
+        kind: "tool",
+        tool: exec.name || def.name,
+      })
+      return def.execute(args, exec)
+    },
+  }
 }
 
 /**
  * Register a definition AND its helm_* dual-name alias in one move. Returns
  * ONE combined disposer: unwinding lifts both spellings together (the
  * WI-037/WI-108 summon contract rides this — either spelling retracts the
- * pair). The alias shares the schema/output/execute BY REFERENCE.
+ * pair). The alias shares the (usage-wrapped) schema/output/execute BY
+ * REFERENCE. P5 wording: the CANONICAL twin's description names the legacy
+ * spelling as the compat alias, the LEGACY def's description names the
+ * canonical twin — both notes carry the retirement path.
+ * `usage` (the service's UsageLog; undefined in bare unit compositions) wires the naming telemetry.
  */
 const registerWithHelmAlias = (
   toolsCtx: { register(def: ToolDefinition): () => void },
+  usage: UsageLog | undefined,
   def: ToolDefinition
 ): (() => void) => {
-  const main = toolsCtx.register(def)
-  const aliasDef = helmAliasDef(def)
+  const instrumented = withToolUsage(def, usage)
+  const alias = helmAliasOf(def.name)
+  // The LEGACY registration carries the legacy note; the alias twin derives
+  // from the SAME instrumented def (one execute object) but from the
+  // ORIGINAL description text, so the two notes never stack.
+  const mainDef: ToolDefinition =
+    alias === undefined
+      ? instrumented
+      : { ...instrumented, description: instrumented.description + HELM_LEGACY_NOTE(alias) }
+  const aliasDef =
+    alias === undefined
+      ? undefined
+      : { ...instrumented, name: alias, description: def.description + HELM_ALIAS_NOTE(def.name) }
+  const main = toolsCtx.register(mainDef)
   const aliasDisposer = aliasDef ? toolsCtx.register(aliasDef) : undefined
   return () => {
     main()
@@ -1005,6 +1152,151 @@ export class Evolution extends Service {
       return undefined
     })
 
+    // ── WI-123 Phase 2 — peer mail wake (the hivemind → session bridge) ──────
+    // ONE mechanism carries BOTH directions of Helmsman↔peer messaging:
+    // boss → peer (helm_peer_message) and peer → boss (hive_signal to the
+    // boss's row address). A mail addressed to a PEER-address-book row is
+    // admitted into that row's TOP-LEVEL session — resident: `followup` on
+    // the live agent; cold (process restarted, peer not resident): persisted
+    // `agents.resume` + `followup`, PLUS a drain of the row's still-pending
+    // mailbox (a restart can leave several queued mails no live listener
+    // ever saw). Acceptance flips the mailbox file to `delivered`; a failure
+    // leaves it `pending` (the durable queue stays and the next wake /
+    // hive_listen picks it up). Children are deliberately untouched — their
+    // channel is the subagent runtime (hive_send).
+    //
+    // The wake message reuses dsh's existing cross-agent relay producer
+    // (`{ kind: "agent-message", form: "relay", senderSessionId }` — the same
+    // source the subagent runtime's sendMessage writes), so the session log,
+    // projections, and the GUI render it with zero new persistence surface.
+    ctx.on("hivemind/message", (msg, filename): undefined => {
+      const row = peerByKey(this.directory, msg.recipient)
+      if (row === undefined || row.kind !== "peer") return
+      const agents = optionalService<{
+        get(id: string): { followup: (m: unknown) => void; status?: string } | undefined
+        resume(options: { resumeSessionId: string; setup?: (agentCtx: unknown) => Promise<unknown> }): Promise<{ agent: { followup: (m: unknown) => void } }>
+      }>(this.ctx, "agents")
+      const horn = optionalService<{
+        read(capabilityName: string, groupId?: string): Array<{ file: string; msg: unknown }>
+        markDelivered(recipient: string, file: string): boolean
+      }>(this.ctx, "hivemind")
+      if (agents === undefined) return // queued — no agents service in this composition
+      const admit = async (): Promise<number> => {
+        let agent = agents.get(row.childId)
+        if (agent !== undefined) {
+          // Resident single-mail admit (the normal live path).
+          admitOne(agent, msg, filename)
+          return 1
+        }
+        // Cold peer: resume the persisted session (mounting its recorded
+        // preset, mirroring the ApiSession resume path) and drain the whole
+        // still-pending mailbox in dispatch order — the resume itself is the
+        // turn-start mechanism, and every queued mail rides the same wake.
+        // The preset source discipline (WI-123, live finding: peer/wi124-
+        // close-verb turn 2): the peer row's `preset` (written at spawn) is
+        // the fast source; rows spawned before that field existed fall back
+        // to the session's OWN record — projections.values.agentPreset, the
+        // exact read dsh's ApiSession resume path makes (`presetForObservation`),
+        // header.agentPreset as the unprojected fallback. Resuming WITHOUT a
+        // mount is the bug itself: the resumed context is unbound, the gate
+        // reads a non-role composition and denys the whole census — so the
+        // no-preset degenerate case logs LOUDLY (it would leave a role bosun
+        // masked and blind), never silently.
+        const presets = optionalService<{ mount(ctx: unknown, id: string): Promise<unknown> }>(this.ctx, "agentPresets")
+        const coldPreset = row.preset ?? (await this.recordedPeerPreset(row.childId))
+        if (presets !== undefined && coldPreset === undefined) {
+          ctx.logger.warn?.(
+            "[evolution] cold peer wake skipped its preset remount — no preset on the ledger row and none recoverable from the persisted session; " +
+              "if this peer is a HELM role composition the dormant gate will mask its census (hive_signal/hive_listen refuse as unknown tools). " +
+              "Renormalize by re-spawning (helm_peer_spawn writes the preset onto the row) or by one round-trip while the peer is resident.",
+            { peer: row.childId, mail: row.mail ?? row.childId },
+          )
+        }
+        const setup =
+          presets && coldPreset
+            ? async (agentCtx: unknown) => {
+                await presets.mount(agentCtx, coldPreset)
+              }
+            : undefined
+        const handle = await agents.resume({ resumeSessionId: row.childId, ...(setup ? { setup } : {}) })
+        agent = handle.agent
+        return admitMailbox(horn, agent, row.mail ?? row.childId, msg, filename)
+      }
+      const admitOne = (
+        agent: { followup: (m: unknown) => void },
+        mail: { sender: string; type: string; content: string },
+        file: string,
+      ): void => {
+        const senderSession = peerByKey(this.directory, mail.sender)?.childId
+        const header = `[HELM peer mail from \`${mail.sender}\`${senderSession ? ` (${senderSession})` : ""} · ${mail.type}]`
+        agent.followup(
+          createMessage({
+            role: "user",
+            content: [{ type: "text", text: `${header}\n\n${mail.content}` }],
+            // The subagent relay producer — persistence-catalog'd, GUI-native.
+            source: {
+              kind: "agent-message",
+              senderSessionId: senderSession ?? "unknown",
+              form: "relay",
+            } as unknown as { kind: "user" },
+          })
+        )
+        horn?.markDelivered(String(row.mail ?? row.childId), file)
+      }
+      /** Drain a cold row's pending mailbox: oldest first, plus the triggering mail. */
+      const admitMailbox = (
+        box: { read(capabilityName: string): Array<{ file: string; msg: unknown }>; markDelivered(recipient: string, file: string): boolean } | undefined,
+        agent: { followup: (m: unknown) => void },
+        recipient: string,
+        trigger: { sender: string; type: string; content: string },
+        triggerFile: string,
+      ): number => {
+        let admitted = 0
+        const seen = new Set<string>()
+        if (box) {
+          for (const entry of box.read(recipient)) {
+            const m = entry.msg as { sender?: string; type?: string; content?: string }
+            if (typeof m?.content !== "string" || m.content === "") continue
+            admitOne(agent, { sender: String(m.sender ?? "unknown"), type: String(m.type ?? "info"), content: m.content }, entry.file)
+            seen.add(entry.file)
+            admitted++
+          }
+        }
+        if (!seen.has(triggerFile)) {
+          admitOne(agent, trigger, triggerFile)
+          admitted++
+        }
+        return admitted
+      }
+      void admit()
+        .then((admitted) => {
+          appendPeerMailAudit(this.directory, {
+            sessionId: row.childId,
+            by: "hivemind/message",
+            mailFrom: msg.sender,
+            delivered: admitted > 0,
+            file: filename,
+          })
+          ctx.logger.debug?.("[evolution] peer mail admitted", {
+            peer: row.childId,
+            mail: row.mail,
+            from: msg.sender,
+            admitted,
+          })
+        })
+        .catch((err) => {
+          // Contained: the mail file stays pending (queued), the peer's next
+          // live wake or hive_listen picks it up. Never break the emitter.
+          ctx.logger.warn?.("[evolution] peer mail admission failed — staying queued", {
+            peer: row.childId,
+            mail: row.mail,
+            file: filename,
+            error: err instanceof Error ? err.message : String(err),
+          })
+        })
+      return undefined
+    })
+
     // Best-effort disposer cleanup: a disposed agent's scoped world already
     // unwound its registrations, so the only real job is dropping the held
     // references. Calling the lift either way is harmless (idempotent) per the
@@ -1203,7 +1495,7 @@ export class Evolution extends Service {
 
       const d1 = ctx.commands.register({
         name: "tick",
-        description: "Run the HIVE energy tick now (decay unused, boost used capabilities) via a turn-scoped hive_tick tool.",
+        description: "Run the HIVE energy tick now (decay unused, boost used capabilities) via a turn-scoped helm_tick tool.",
         handler: (inv) => {
           const gate = requireAwake(inv)
           if (gate) return gate
@@ -1230,7 +1522,7 @@ export class Evolution extends Service {
 
       const d2 = ctx.commands.register({
         name: "spawn",
-        description: "Manifest a new HIVE capability preset via a turn-scoped hive_spawn tool.",
+        description: "Manifest a new HIVE capability preset via a turn-scoped helm_spawn tool.",
         input: { hint: "<name> — <description>" },
         handler: (inv) => {
           const gate = requireAwake(inv)
@@ -1298,7 +1590,7 @@ export class Evolution extends Service {
                     const dir = this.spawn(name, description, persona, modelTier)
                     return {
                       consumed: true,
-                      text: `Capability \`${name}\` manifested at ${dir} (energy 50${modelTier ? `, tier ${modelTier}` : ""}). Dispatch it with hive_dispatch (capability "${name}").`,
+                      text: `Capability \`${name}\` manifested at ${dir} (energy 50${modelTier ? `, tier ${modelTier}` : ""}). Dispatch it with helm_crew_dispatch (capability "${name}").`,
                     }
                   } catch (err) {
                     return {
@@ -1324,7 +1616,7 @@ export class Evolution extends Service {
 
       const d3 = ctx.commands.register({
         name: "dissolve",
-        description: "Return a HELM capability to the harbor (archive its preset) via a turn-scoped hive_dissolve tool.",
+        description: "Return a HELM capability to the harbor (archive its preset) via a turn-scoped helm_dissolve tool.",
         input: { hint: "<name>" },
         handler: (inv) => {
           const gate = requireAwake(inv)
@@ -1362,7 +1654,7 @@ export class Evolution extends Service {
       const d4 = ctx.commands.register({
         name: "evolve",
         description:
-          "Show the HIVE roster, energy and the mutation queue, and run the evolution analysis (turn-scoped hive_evolve); operator-approved charter mutations execute via the hive_evolve_apply executor in the same summon.",
+          "Show the HIVE roster, energy and the mutation queue, and run the evolution analysis (turn-scoped helm_evolve); operator-approved charter mutations execute via the helm_evolve_apply executor in the same summon.",
         handler: (inv) => {
           const gate = requireAwake(inv)
           if (gate) return gate
@@ -1392,7 +1684,7 @@ export class Evolution extends Service {
               }
             },
             "Run the evolution analysis: call the summoned tool for the live roster and the mutation queue, then report state, gaps, and any spawn/mutate/dissolve proposals. " +
-              "If the operator confirmed a pending mutation this turn (or points at an approved-but-unapplied record and its archived approval), execute it with `hive_evolve_apply` — carrying the operator's approval words verbatim — and report the executor's verification."
+              "If the operator confirmed a pending mutation this turn (or points at an approved-but-unapplied record and its archived approval), execute it with `helm_evolve_apply` — carrying the operator's approval words verbatim — and report the executor's verification."
           )
         },
       })
@@ -1417,7 +1709,7 @@ export class Evolution extends Service {
       // the registry — no extra mechanism.
       const d5 = ctx.commands.register({
         name: "awaken",
-        description: "Awaken this session as the Helmsman — the orchestrator persona at the Helm station of HELM (registry flip, doctrine, summon the turn-scoped hive_awaken_spawn tool).",
+        description: "Awaken this session as the Helmsman — the orchestrator persona at the Helm station of HELM (registry flip, doctrine, summon the turn-scoped helm_awaken_spawn tool).",
         input: { hint: "[context — what you are working on; a hint for the awakening dossier]" },
         // async: the B5 board seam awaits autoRegister; the command runtime
         // awaits the handler either way (B5 harness drives it with await).
@@ -1487,7 +1779,7 @@ export class Evolution extends Service {
             )
             return {
               kind: "success" as const,
-              text: "/awaken: already awakened — no state change. The re-awakening analysis (evolution-style gap analysis) has been handed to the agent with a turn-scoped hive_evolve tool.",
+              text: "/awaken: already awakened — no state change. The re-awakening analysis (evolution-style gap analysis) has been handed to the agent with a turn-scoped helm_evolve tool.",
             }
           }
 
@@ -1545,7 +1837,7 @@ export class Evolution extends Service {
                 const title = raw.trim() ? raw.trim() : `Session ${sessionId}`
                 const reg = await autoRegister(this.directory, sessionId, sessionId, title)
                 if (reg.action === "registered") {
-                  boardNote = `Board: registered work item ${reg.item.id} — "${reg.item.title}" (session-first; this session owns it; hive_board_list shows it).`
+                  boardNote = `Board: registered work item ${reg.item.id} — "${reg.item.title}" (session-first; this session owns it; helm_chart_list shows it).`
                 } else {
                   // W-049: name the outcome so the model can act on it.
                   boardNote = `Board: no new work item — outcome ${reg.action}${reg.item?.id ? ` (existing item ${reg.item.id})` : ""}.`
@@ -1554,7 +1846,7 @@ export class Evolution extends Service {
                 this.ctx.logger.warn?.("[board] awaken auto-register failed", { error: String(err), sessionId })
                 boardNote =
                   "Board: auto-register could not run for this awaken (board subsystem reported an error; the flip itself is unaffected — " +
-                  "check the board root, or file later with hive_board_create)."
+                  "check the board root, or file later with helm_chart_create)."
               }
             }
           }
@@ -1603,7 +1895,7 @@ export class Evolution extends Service {
           )
           return {
             kind: "success" as const,
-            text: `/awaken: HIVE awakened for session ${sessionId}. Registry recorded, hive tools lifted, coordinator doctrine registered, turn-scoped hive_awaken_spawn summoned — the awaken brief has been handed to the agent. ${boardNote}`,
+            text: `/awaken: HIVE awakened for session ${sessionId}. Registry recorded, hive tools lifted, coordinator doctrine registered, turn-scoped helm_awaken_spawn summoned — the awaken brief has been handed to the agent. ${boardNote}`,
           }
         },
       })
@@ -1619,7 +1911,7 @@ export class Evolution extends Service {
       // dossier would promise a roster the flip then contradicts).
       const d6 = ctx.commands.register({
         name: "status",
-        description: "View the HELM ecosystem — the crew manifest with energies, the harbor (dissolved), and the last tick — via a turn-scoped read-only hive_status tool.",
+        description: "View the HELM ecosystem — the crew manifest with energies, the harbor (dissolved), and the last tick — via a turn-scoped read-only helm_crew_status tool.",
         handler: (inv) => {
           const gate = requireAwake(inv)
           if (gate) return gate
@@ -1633,7 +1925,7 @@ export class Evolution extends Service {
                 "Return the HELM ecosystem dossier — the crew manifest (active capabilities) with energies, the harbor (dissolved capabilities), and the last tick. Read-only: it changes nothing.",
                 () => composeEcosystemSnapshot(this.snapshotSource())
               ),
-            "Show the HELM ecosystem state: call hive_status, then relay the crew manifest, the harbor, and the last tick. Add one-line observations if any are obvious (decay watchdogs, empty crew manifest) — no invented data."
+            "Show the HELM ecosystem state: call helm_crew_status, then relay the crew manifest, the harbor, and the last tick. Add one-line observations if any are obvious (decay watchdogs, empty crew manifest) — no invented data."
           )
         },
       })
@@ -1705,7 +1997,7 @@ export class Evolution extends Service {
                   type: "text",
                   text:
                     `[HIVE /dream] Dream surface open: the dreamtime tools are live until the dream completes ` +
-                    `— start with the dreamtime skill. hive_dream_complete closes the surface; ` +
+                    `— start with the dreamtime skill. helm_dream_complete closes the surface; ` +
                     `/dream releases it early or summons it again.`,
                 },
               ],
@@ -1714,7 +2006,7 @@ export class Evolution extends Service {
           )
           return {
             kind: "success" as const,
-            text: "/dream: dream surface open — the dreamtime tools are live until the dream completes; hive_dream_complete closes the surface, /dream releases it early or summons it again.",
+            text: "/dream: dream surface open — the dreamtime tools are live until the dream completes; helm_dream_complete closes the surface, /dream releases it early or summons it again.",
           }
         },
       })
@@ -1756,7 +2048,7 @@ export class Evolution extends Service {
       const d8 = ctx.commands.register({
         name: "board-close",
         description:
-          "Close a hive-board work item as DONE WITHOUT A DREAM (§5.4 escape hatch, badged on the item) via a turn-scoped hive_board_close tool; the reason line is recorded verbatim on the transition entry.",
+          "Close a hive-board work item as DONE WITHOUT A DREAM (§5.4 escape hatch, badged on the item) via a turn-scoped helm_chart_close tool; the reason line is recorded verbatim on the transition entry.",
         input: { hint: "[<WI-id>] [reason — the line recorded on the transition]" },
         handler: (inv) => {
           const gate = requireAwake(inv)
@@ -1794,7 +2086,7 @@ export class Evolution extends Service {
       const d9 = ctx.commands.register({
         name: "board-release",
         description:
-          "Release a hive-board work item's ownership: un-own, tombstone the released session into released_sessions[], re-stamp spec_hash — via a turn-scoped hive_board_release tool. The unblock for a done-but-still-owned item (WI-083) and for zombie in_progress rows.",
+          "Release a hive-board work item's ownership: un-own, tombstone the released session into released_sessions[], re-stamp spec_hash — via a turn-scoped helm_chart_release tool. The unblock for a done-but-still-owned item (WI-083) and for zombie in_progress rows.",
         input: { hint: "[<WI-id>] [todo|backlog — the column for an in_progress item, default todo]" },
         handler: (inv) => {
           const gate = requireAwake(inv)
@@ -1842,7 +2134,7 @@ export class Evolution extends Service {
       const d10 = ctx.commands.register({
         name: "board-reopen",
         description:
-          "Reopen a done hive-board work item (done → in_progress, ownership per WI-069's rule) via a turn-scoped hive_board_reopen tool. Tombstones in released_sessions[] are respected — a released session cannot re-own.",
+          "Reopen a done hive-board work item (done → in_progress, ownership per WI-069's rule) via a turn-scoped helm_chart_reopen tool. Tombstones in released_sessions[] are respected — a released session cannot re-own.",
         input: { hint: "[<WI-id>] [note — free text recorded on the transition]" },
         handler: (inv) => {
           const gate = requireAwake(inv)
@@ -1903,11 +2195,12 @@ export class Evolution extends Service {
     ctx.effect(() =>
       registerWithHelmAlias(
         ctx.tools,
+        this.usageLog,
         defineTool({
           name: "hive_dispatch",
           description:
             "Dispatch a HIVE worker as a child agent (address forms on the `capability` parameter).\n" +
-            "ALWAYS starts a NEW instance. To CONTINUE ongoing work with a child, do NOT re-dispatch: hive_send its durable session id (from the dispatch result, or hive_children for your live children). New parallel work on the same capability = dispatch again.\n" +
+            "ALWAYS starts a NEW instance. To CONTINUE ongoing work with a child, do NOT re-dispatch: helm_crew_send its durable session id (from the dispatch result, or helm_crew_children for your live children). New parallel work on the same capability = dispatch again.\n" +
             "Shapes: 'resident' (default) — background child; its report arrives as a message and it survives restarts. 'one-shot' — synchronous consult; the result returns inline as this tool's output. One-shot only for short, self-contained, result-shaped consults (dreamcatcher Recall); everything else stays resident.\n" +
             "The capability's own method plus the HIVE standing context are composed into the child automatically — write the TASK brief only (intent over implementation); do not re-teach the capability its own job.\n" +
             "builtin/dreamcatcher is read-only by construction and carries its Recall/Audit method on the plugin side — the prompt need only state the job (mode and scope), not the method.",
@@ -1927,7 +2220,7 @@ export class Evolution extends Service {
             shape: {
               type: "string",
               description:
-                "'resident' (default) — background child; its report arrives as a message and hive_send steers it later. " +
+                "'resident' (default) — background child; its report arrives as a message and helm_crew_send steers it later. " +
                 "'one-shot' — synchronous consult; the result returns inline. dreamcatcher Recall is the canonical one-shot; Audit stays resident; capability dispatches are always resident (workers are services, not calls).",
             },
             model: {
@@ -1939,19 +2232,32 @@ export class Evolution extends Service {
             dream_ids: {
               type: "string",
               description:
-                'Artifact ids to inject into the child\'s prompt VERBATIM (code-side; not re-typed): "I-012, W-007, SNG-003". These are the DREAM POINTERS lines the dreamcatcher returned (or ids you picked from hive_dream_rank) — the plugin reads the archive and appends the full artifact texts, so the worker gets the content and your context keeps only the pointers.',
+                'Artifact ids to inject into the child\'s prompt VERBATIM (code-side; not re-typed): "I-012, W-007, SNG-003". These are the DREAM POINTERS lines the dreamcatcher returned (or ids you picked from helm_dream_rank) — the plugin reads the archive and appends the full artifact texts, so the worker gets the content and your context keeps only the pointers.',
+            },
+            wi: {
+              type: "string",
+              description:
+                'WI-122 optional task binding: the board work item this child serves, e.g. "WI-122" (case/zero-padding forgiving). ' +
+                "The binding rides the child's registry record AND its durable label (so helm_crew_children and the UI show the task); resident children only.",
+            },
+            hat: {
+              type: "string",
+              description:
+                'WI-122 optional initial hat outfit as a comma-separated list of hat ids: "jarvis, flutter". ' +
+                "Each hat must already exist in the wardrobe (helm_hat_list); a missing id refuses the whole dispatch BEFORE anything starts. " +
+                "The hats compose the child's initial outfit prompt and its registry record — mid-task donning extends the set (helm_hat_don); dispatch-time hats are never a ceiling. Resident children only.",
             },
             label: {
               type: "string",
               description:
                 "Human-readable suffix for the child's durable label — the dispatch ADDRESS is always its prefix " +
-                "(e.g. 'capability/fitd26-admin-ui · my-task'), so hive_children always identifies which capability a child belongs to. Omit for the plain address.",
+                "(e.g. 'capability/fitd26-admin-ui · my-task'), so helm_crew_children always identifies which capability a child belongs to. Omit for the plain address.",
             },
           },
           execute: async (args, exec) => {
             const parent = exec.agent as Agent | undefined
             if (!parent) {
-              throw new Error("hive_dispatch must be called from within an agent turn (no calling agent in scope)")
+              throw new Error("helm_crew_dispatch must be called from within an agent turn (no calling agent in scope)")
             }
             const target = parseDispatchTarget(args.capability)
             const def = target.kind === "builtin" ? BUILTIN_AGENTS[target.id] : undefined
@@ -1970,6 +2276,47 @@ export class Evolution extends Service {
                 `builtin/${target.id} does not support shape "${shape}" — allowed: ${def.shapes.join(", ")}. ${def.shapeGuidance}`
               )
             }
+            // ── WI-122 — optional task/hat binding, preflighted before start ──
+            // Same fan-out discipline as the role presets: an invalid binding
+            // refuses the WHOLE dispatch before the first child starts.
+            let wiMeta: string | undefined
+            if (args.wi !== undefined && String(args.wi).trim() !== "") {
+              wiMeta = normaliseWiId(String(args.wi))
+              if (wiMeta === undefined) {
+                throw new Error(
+                  `helm_crew_dispatch: invalid wi "${String(args.wi)}" — pass a board work item id like "WI-122" (case and zero-padding forgiven). Nothing was dispatched.`
+                )
+              }
+            }
+            let hatSlugs: string[] = []
+            if (args.hat !== undefined && String(args.hat).trim() !== "") {
+              hatSlugs = [...new Set(String(args.hat).split(",").map((h) => normaliseHatId(h)).filter((h) => h !== ""))]
+              const bad = hatSlugs.find((h) => !isHatId(h))
+              if (bad !== undefined) {
+                throw new Error(
+                  `helm_crew_dispatch: invalid hat id "${bad}" — hat ids are lowercase letters, digits, dashes (1-64 chars). Nothing was dispatched.`
+                )
+              }
+              if ((wiMeta !== undefined || hatSlugs.length > 0) && shape !== "resident") {
+                throw new Error(
+                  `helm_crew_dispatch: wi:/hat: bind RESIDENT children (the task's bosun) — a one-shot consult wears nothing and owns no task. ` +
+                    `Re-dispatch with shape "resident" (or drop the binding for the consult). Nothing was dispatched.`
+                )
+              }
+            }
+            const resolvedHats = hatSlugs.map((h) => {
+              const read = readHat(this.directory, h)
+              if (!read) {
+                throw new Error(
+                  `helm_crew_dispatch: hat "${h}" is not in the wardrobe — NOTHING was dispatched. Run helm_hat_list for the current wardrobe ` +
+                    `(a hat your bosun needs and nobody authored yet is its handover delta, not a dispatch blocker).`
+                )
+              }
+              return { id: h, title: read.title, revision: read.revision }
+            })
+            const parentSessionId = String(
+              (parent.session as { id?: unknown } | undefined)?.id ?? (parent as { id?: unknown }).id ?? "",
+            )
             let persona: string
             if (def) {
               // Built-ins: their full plugin-side method, passed through
@@ -2000,7 +2347,7 @@ export class Evolution extends Service {
             // unknown tier value in preset.yml are all "no route" outcomes,
             // never errors and never a guessed provider (the OpenCode rule).
             if (args.model !== undefined && String(args.model).trim() === "") {
-              throw new Error(`hive_dispatch: empty model override — pass "<provider>/<model-id>" or a bare "<model-id>"`)
+              throw new Error(`helm_crew_dispatch: empty model override — pass "<provider>/<model-id>" or a bare "<model-id>"`)
             }
             const presetSpec = def ? undefined : readPresetModelSpec(path.join(this.capabilitiesPath, target.id))
             const route = resolveModelRoute({
@@ -2061,6 +2408,24 @@ export class Evolution extends Service {
             }
             // The child's task prompt: the brief + (resolved dream artifacts).
             const taskPrompt = dreamBlock ? `${String(args.prompt)}\n\n${dreamBlock}` : String(args.prompt)
+            // WI-122: the initial hat outfit rides the task prompt (resident only —
+            // the preflight above refuses a one-shot binding).
+            const hatOutfitBlock = resolvedHats.length > 0 ? composeHatOutfitBlock(resolvedHats) : undefined
+            const childTaskPrompt = hatOutfitBlock ? `${taskPrompt}\n\n${hatOutfitBlock}` : taskPrompt
+            // The durable label carries the binding tail (WI + hats) AFTER the
+            // address prefix and the caller label — an empty meta composes the
+            // byte-identical pre-WI label.
+            const metaLabel =
+              shape === "resident" && (wiMeta !== undefined || resolvedHats.length > 0)
+                ? composeDispatchMetaLabel(
+                    address,
+                    args.label,
+                    {
+                      ...(wiMeta !== undefined ? { wi: wiMeta } : {}),
+                      ...(resolvedHats.length > 0 ? { hats: resolvedHats.map((h) => h.id) } : {}),
+                    },
+                  )
+                : composeDispatchLabel(address, args.label, shape === "one-shot" ? shape : undefined)
 
             if (shape === "one-shot") {
               const def2 = def!
@@ -2080,7 +2445,7 @@ export class Evolution extends Service {
               if (oneShotFilter) this.dispatchToolFilters.set(String(childId), oneShotFilter)
               const activation = await this.ctx.subagents.startActivation({
                 provider: "spawn",
-                label: composeDispatchLabel(address, args.label, "one-shot"),
+                label: metaLabel,
                 childId,
                 delivery: "caller",
                 signal: exec.signal,
@@ -2091,6 +2456,13 @@ export class Evolution extends Service {
                 // bosun-composed parent must not mint role-composed children).
                 agentPreset: CAPABILITY_CHILD_PRESET,
                 ...(agentOptions ? { agentOptions } : {}),
+              })
+              this.registerDispatchChildLedger({
+                childId: String(activation.childId),
+                address,
+                label: metaLabel,
+                parentSessionId,
+                shape: "one-shot",
               })
               this.markUsed(target.id, String(activation.childId))
               this.usageLog.append({ kind: "dispatch-activated", childId: String(activation.childId), address, shape })
@@ -2128,12 +2500,12 @@ export class Evolution extends Service {
             if (residentFilter) this.dispatchToolFilters.set(String(childId), residentFilter)
             const start = await this.ctx.subagents.startActivation({
               provider: "spawn",
-              label: composeDispatchLabel(address, args.label),
+              label: metaLabel,
               childId,
               delivery: "parent",
               signal: exec.signal,
               parent,
-              prompt: [{ type: "text", text: persona ? `${persona}\n\n---\n\n# Dispatched task\n\n${taskPrompt}` : taskPrompt }] as ContentBlock[],
+              prompt: [{ type: "text", text: persona ? `${persona}\n\n---\n\n# Dispatched task\n\n${childTaskPrompt}` : childTaskPrompt }] as ContentBlock[],
               // Web-gap fix: capability children compose `standard` EXPLICITLY
               // (never inherit the caller's composition — a helmsman- or
               // bosun-composed parent must not mint role-composed children).
@@ -2142,14 +2514,27 @@ export class Evolution extends Service {
               // model; dsh merges it over the parent's route child-side).
               ...(agentOptions ? { agentOptions } : {}),
             })
+            this.registerDispatchChildLedger({
+              childId: String(start.childId),
+              address,
+              label: metaLabel,
+              parentSessionId,
+              shape: "resident",
+              ...(wiMeta !== undefined ? { wi: wiMeta } : {}),
+              ...(resolvedHats.length > 0
+                ? { hatRevs: Object.fromEntries(resolvedHats.map((h) => [h.id, h.revision])) }
+                : {}),
+            })
             this.markUsed(target.id, String(start.childId))
             this.usageLog.append({ kind: "dispatch-activated", childId: String(start.childId), address, shape })
             return (
               `Dispatched ${target.kind === "builtin" ? `builtin/${target.id}` : `capability/${target.id}`} as a resident continuable child (session ${String(start.childId)}).` +
+              (wiMeta !== undefined ? ` Task binding: ${wiMeta} (registry + label).` : "") +
+              (resolvedHats.length > 0 ? ` Hats: ${resolvedHats.map((h) => `${h.id}@${h.revision}`).join(", ")} — the child's brief carries the outfit; helm_hat_don/read finish the wear.` : "") +
               (route ? ` Model route: ${routeLabel}.` : "") +
               (dreamNote ? ` ${dreamNote}` : "") +
               (def ? " Read-only tool filter re-applied at the child's creation window (I-070)." : "") +
-              ` Continue THIS child with hive_send(session: "${String(start.childId)}", message) when it holds relevant context; hive_children lists your children with their dispatch labels; dispatch again only for fresh or parallel work.`
+              ` Continue THIS child with helm_crew_send(session: "${String(start.childId)}", message) when it holds relevant context; helm_crew_children lists your children with their dispatch labels; dispatch again only for fresh or parallel work.`
             )
           },
           output: TEXT_OUT,
@@ -2172,15 +2557,16 @@ export class Evolution extends Service {
       // registerWithHelmAlias (helm_crew_send / helm_crew_children twins).
       const send = registerWithHelmAlias(
         ctx.tools,
+        this.usageLog,
         defineTool({
           name: "hive_send",
           description:
-            "Steer one of YOUR resident HIVE children — the durable session id a hive_dispatch result named — with one message. The child admits it at its nearest step boundary while running, starts a turn while idle, and cold-resumes from disk when not live. Direct children only (adjacency enforced by the runtime); the built-in send_message cannot reach subagent children.",
+            "Steer one of YOUR resident HIVE children — the durable session id a helm_crew_dispatch result named — with one message. The child admits it at its nearest step boundary while running, starts a turn while idle, and cold-resumes from disk when not live. Direct children only (adjacency enforced by the runtime); the built-in send_message cannot reach subagent children.",
           parameters: {
             session: {
               type: "string",
               required: true,
-              description: "The child's durable session id, exactly as the hive_dispatch result printed it.",
+              description: "The child's durable session id, exactly as the helm_crew_dispatch result printed it.",
             },
             message: {
               type: "string",
@@ -2190,11 +2576,11 @@ export class Evolution extends Service {
           },
           execute: async (args, exec) => {
             const parent = exec.agent as Agent | undefined
-            if (!parent) throw new Error("hive_send must be called from within an agent turn (no calling agent in scope)")
+            if (!parent) throw new Error("helm_crew_send must be called from within an agent turn (no calling agent in scope)")
             const sessionId = String(args.session ?? "").trim()
-            if (!sessionId) throw new Error("hive_send: empty session id — pass the durable id from the hive_dispatch result (hive_children lists them)")
+            if (!sessionId) throw new Error("helm_crew_send: empty session id — pass the durable id from the helm_crew_dispatch result (helm_crew_children lists them)")
             const message = String(args.message ?? "").trim()
-            if (!message) throw new Error("hive_send: empty message — say what the child should do with what it has")
+            if (!message) throw new Error("helm_crew_send: empty message — say what the child should do with what it has")
             try {
               // SessionId is a dsh-session branded type; evolution does not
               // depend on that package's types — the adjacency + durability
@@ -2207,7 +2593,7 @@ export class Evolution extends Service {
                 { signal: exec.signal }
               )
             } catch (err) {
-              return `Not delivered — ${sessionId}: ${err instanceof Error ? err.message : String(err)} (hive_children lists the children you can steer).`
+              return `Not delivered — ${sessionId}: ${err instanceof Error ? err.message : String(err)} (helm_crew_children lists the children you can steer).`
             }
             return `Message accepted for ${sessionId} — running → next step boundary; idle → new turn; was not live → cold-resumed from disk.`
           },
@@ -2217,16 +2603,27 @@ export class Evolution extends Service {
 
       const childrenTool = registerWithHelmAlias(
         ctx.tools,
+        this.usageLog,
         defineTool({
           name: "hive_children",
           description:
-            "List YOUR direct HIVE children — every resident and historical child session dispatched from this coordinator — with id, shape (resident/one-shot), and the dispatch label (always prefixed by the capability address, so list output doubles as the capability's live-instance view). The address book hive_send steers against.",
-          parameters: {},
-          execute: async (_args, exec) => {
+            "List YOUR direct HIVE children — every resident and historical child session dispatched from this coordinator — with id, shape (resident/one-shot), and the dispatch label (always prefixed by the capability address, so list output doubles as the capability's live-instance view). The address book helm_crew_send steers against. " +
+            'WI-122 roster lifecycle: status defaults to "active" — archived children drop off the default roster but remain resumable (helm_crew_send still cold-resumes them, WI linkage intact); pass status "archived" or "all" to see them. Task binding (WI-id) and worn hats ride the registry.',
+          parameters: {
+            status: {
+              type: "string",
+              description: 'Roster lifecycle filter (WI-122): "active" (default) | "archived" | "all".',
+            },
+          },
+          execute: async (args, exec) => {
             const parent = exec.agent as Agent | undefined
-            if (!parent) throw new Error("hive_children must be called from within an agent turn (no calling agent in scope)")
+            if (!parent) throw new Error("helm_crew_children must be called from within an agent turn (no calling agent in scope)")
             const parentSessionId = String((parent.session as { id?: unknown } | undefined)?.id ?? (parent as { id?: unknown }).id ?? "")
-            if (!parentSessionId) throw new Error("hive_children: no resolvable session id on the calling agent")
+            if (!parentSessionId) throw new Error("helm_crew_children: no resolvable session id on the calling agent")
+            const status = args.status === undefined || String(args.status).trim() === "" ? "active" : String(args.status)
+            if (status !== "active" && status !== "archived" && status !== "all") {
+              throw new Error(`helm_crew_children: invalid status "${status}" — use "active" (default), "archived", or "all".`)
+            }
             let children
             try {
               // dsh 0.2.2-rc.2 (audit tmp/0.2.2rc1-to-0.2.2rc2/): the runtime's
@@ -2240,14 +2637,879 @@ export class Evolution extends Service {
             } catch (err) {
               return `Child catalog unavailable: ${err instanceof Error ? err.message : String(err)}`
             }
-            if (!children || children.length === 0) return "No HIVE children yet — dispatch with hive_dispatch; the result names each child's durable session id."
-            const lines = children.map((c) => `- ${String(c.id)} — ${c.mode}${"label" in c && c.label ? ` — ${c.label}` : ""}`)
-            return [`Your HIVE children (${lines.length}):`, ...lines].join("\n")
+            if (!children || children.length === 0) return "No HIVE children yet — dispatch with helm_crew_dispatch; the result names each child's durable session id."
+            // WI-122: merge the child-registry ledger (task binding, worn hats,
+            // lifecycle state). A child with no ledger row (dispatched before
+            // the registry, or via plain startActivation) stays ACTIVE by
+            // definition — absence cannot archive a ship that is still sailing.
+            const ledger = readChildrenLedger(this.directory)
+            const rows = children
+              .map((c) => ({ c, rec: ledger.children[String(c.id)] }))
+              .filter(({ rec }) => {
+                if (status === "all") return true
+                const state = rec?.state ?? "active"
+                return state === status
+              })
+            const activeCount = children.filter((c) => (ledger.children[String(c.id)]?.state ?? "active") === "active").length
+            const archivedCount = children.length - activeCount
+            if (rows.length === 0) {
+              return (
+                `No children match roster status "${status}" (${children.length} tracked: ${activeCount} active, ${archivedCount} archived). ` +
+                `Pass status:"all" or "archived".`
+              )
+            }
+            const lines = rows.map(({ c, rec }) => {
+              let line = `- ${String(c.id)} — ${c.mode}`
+              if ("label" in c && c.label) line += ` — ${c.label}`
+              if (rec) {
+                if (rec.wi) line += ` · ${rec.wi}`
+                if (rec.hats.length > 0) line += ` · hats:${rec.hats.map((h) => `${h.hat}@${h.revAtDon}`).join(",")}`
+                line += rec.state === "archived"
+                  ? ` · ARCHIVED${rec.archivedAt ? ` ${rec.archivedAt.slice(0, 10)}` : ""}${rec.archiveReason ? ` (reason: ${rec.archiveReason})` : ""}`
+                  : ` · active`
+              } else {
+                line += ` · (untracked — pre-registry dispatch)`
+              }
+              return line
+            })
+            const rosterNote = archivedCount > 0 ? ` [roster: ${activeCount} active, ${archivedCount} archived — resumable via helm_crew_send]` : ""
+            return [`Your HIVE children (${rows.length} shown of ${children.length}${rosterNote}):`, ...lines].join("\n")
           },
           output: TEXT_OUT,
         })
       )
       return () => { send(); childrenTool }
+    })
+
+    // ── WI-123 Phase 1+2 — PEER bosuns: top-level session spawn + durable mail ─
+    // The peer leg of the bosun topology: `hive_peer_spawn` creates an
+    // INDEPENDENT TOP-LEVEL DSH session (ctx.agents.create — the same
+    // programmatic-root-session chain dsh's own webhook path uses, session
+    // reference: dsh-webhook lib/types/session.js createWebhookSession) bound
+    // to an agent preset, and registers it in the crew address book with a
+    // hivemind mailbox identity. `hive_peer_message` sends durable peer mail;
+    // the `hivemind/message` listener (registered in the constructor below)
+    // admits mail addressed to a PEER row into that row's session — live via
+    // followup on the resident agent, cold via agents.resume + followup — so
+    // reports arrive at a coordinator as an ordinary turn, never a poll.
+    //
+    // WHY NOT hive_dispatch: the subagent runtime is TREE-scoped by design
+    // (SubagentManager.rootOf/sendMessage — children share the dispatching
+    // root's tree; a child-of-child can never become a root). Peer spawn
+    // deliberately leaves that runtime: no parentSession in the created
+    // session's meta ⇒ delegationDepth stays 0, the session appears in the
+    // dsh session list as an ordinary top-level conversation the operator can
+    // open and chat in directly, and the awaken/bind gates treat it as a
+    // top-level station.
+    //
+    // OWNERSHIP: create/resume are called on THIS service's context, so the
+    // AgentHandles are held by the evolution service scope (process lifetime),
+    // never disposed by the tool — the peer session persists on disk through
+    // restarts and the registry row is its address. A peer is NOT disposed on
+    // archive: archive flips the ledger row exactly like children (WI-122).
+    ctx.effect(() => {
+      // The hivemind face peer mail needs (optional: without the mailbox
+      // service there is no durable queue, so message refuses loud — a wake
+      // with no file behind it would be process-local pretending to be mail).
+      interface HivemindMailLike {
+        send: (
+          sender: string,
+          recipient: string,
+          type: "question" | "info" | "result" | "request",
+          content: string,
+          groupId?: string,
+        ) => { filename: string; delivered: boolean }
+        markDelivered: (recipient: string, file: string) => boolean
+      }
+
+      /** The caller's session id + its address-book mail identity (row first, session id fallback). */
+      const callerIdentity = (callerSessionId: string): string => {
+        const row = peerByKey(this.directory, callerSessionId)
+        return row?.mail ?? callerSessionId
+      }
+
+      /** The dsh `Agent` runtime face peer mail needs — structural, W-044-safe. */
+      interface AgentsLike {
+        get(id: string): { followup: (m: unknown) => void; status?: string } | undefined
+        resume(options: {
+          resumeSessionId: string
+          setup?: (agentCtx: unknown, agent: unknown) => unknown
+        }): Promise<{ agent: { followup: (m: unknown) => void } }>
+      }
+      interface AgentsCreateLike extends AgentsLike {
+        create(options: {
+          sessionId: string
+          meta: { cwd: string; agentPreset?: string }
+          agentOptions?: Record<string, unknown>
+          setup?: (agentCtx: unknown) => Promise<unknown>
+        }): Promise<{ agent: { id: string; session: unknown; followup: (m: unknown) => void } }>
+      }
+      interface PresetsLike {
+        resolve(id: string): Promise<unknown>
+        mount(ctx: unknown, id: string): Promise<unknown>
+      }
+      interface WorkspaceRegistryLike {
+        create(path: string): Promise<{ path: string; attachSession(id: string): Promise<void> }>
+      }
+      interface SessionTitleLike {
+        rename(session: unknown, title: string): void
+      }
+
+      const topCallerSession = (exec: { agent?: unknown }): string | undefined => {
+        const agent = exec.agent as { session?: { id?: unknown; header?: { delegationDepth?: unknown } }; id?: unknown } | undefined
+        const sessionId = agent ? String(agent.session?.id ?? agent.id ?? "") : ""
+        if (!sessionId) return undefined
+        const depth = agent?.session?.header?.delegationDepth
+        if (typeof depth === "number" && depth > 0) return undefined
+        return sessionId
+      }
+
+      // ── hive_peer_spawn ────────────────────────────────────────────────────
+      const spawnTool = registerWithHelmAlias(
+        ctx.tools,
+        this.usageLog,
+        defineTool({
+          name: "hive_peer_spawn",
+          description:
+            "Spawn a PEER bosun: an independent TOP-LEVEL DSH session (not a child of this one — it appears in the session list as its own conversation the operator can open and chat with directly), bound to an agent preset, with its own hivemind mailbox identity. " +
+            "Returns the new session id (addressable by mail name or session id), registers it in the peer address book, and starts its first turn on the task brief. " +
+            "Message it with helm_peer_message; it reports back through the hivemind mailbox, which is delivered into your session as a turn automatically. " +
+            "Spawn on task start, archive when done (helm_crew_archive works on peer rows) — bosuns are 1:1 with tasks, peers included.",
+          parameters: {
+            brief: {
+              type: "string",
+              required: true,
+              description:
+                "The task brief — the peer's first-turn task. Full scope, constraints, acceptance criteria, current state, user decisions (the same discipline as a hive_dispatch prompt).",
+            },
+            name: {
+              type: "string",
+              required: true,
+              description:
+                "The peer's mailbox identity — lowercase letters, digits, dashes (e.g. 'wi123-bosun'). This is its durable routing address: the address book maps mail ↔ session, and mail to it (hive_signal or helm_peer_message) is delivered into its session automatically.",
+            },
+            preset: {
+              type: "string",
+              description: 'Agent preset the peer is composed with (default "bosun" — the HELM role preset when the deployment composes the role roster). Resolved against the preset roster; unknown ids refuse the whole spawn.',
+            },
+            model: {
+              type: "string",
+              description:
+                'Optional model route, as "<provider>/<model-id>" (model ids may contain slashes) or a bare "<model-id>" on the session\'s own provider. Omit to inherit.',
+            },
+            wi: {
+              type: "string",
+              description: 'Optional board work item binding, e.g. "WI-123" (case/zero-padding forgiven). Rides the registry row AND the session label.',
+            },
+            hat: {
+              type: "string",
+              description: 'Optional initial hat outfit, comma-separated hat ids ("jarvis, flutter"). Each must exist in the wardrobe (hive_hat_list); a missing id refuses the whole spawn. The brief carries the outfit block.',
+            },
+            label: {
+              type: "string",
+              description: "Human-readable session label (the dsh session title). Default: derived from name + wi.",
+            },
+            coordinator_mail: {
+              type: "string",
+              description: "This session's own mailbox identity (default \"helmsman\") — the address the peer reports back to. Registered the first time you spawn (durable, one row per session).",
+            },
+          },
+          execute: async (args, exec) => {
+            const callerSessionId = topCallerSession(exec)
+            if (!callerSessionId) {
+              throw new Error(
+                "helm_peer_spawn is a TOP-LEVEL station move: a delegated child (delegationDepth > 0) cannot spawn peers — route it through your coordinator, who owns the peer topology."
+              )
+            }
+            const brief = String(args.brief ?? "").trim()
+            if (!brief) throw new Error("helm_peer_spawn: empty brief — say what the peer's task is (the brief is its first turn)")
+            const mail = normaliseMailName(String(args.name ?? ""))
+            if (!mail) {
+              throw new Error(
+                "helm_peer_spawn: empty/illegal name — the mail identity is lowercase letters, digits, dashes (e.g. 'wi123-bosun'). Nothing was spawned."
+              )
+            }
+
+            // ── Services (fail-closed preflight — nothing is created on a miss) ──
+            const agents = optionalService<AgentsCreateLike>(this.ctx, "agents")
+            if (!agents || typeof agents.create !== "function") {
+              throw new Error(
+                "helm_peer_spawn: the dsh agents service is unavailable in this composition — peer spawn creates top-level sessions through ctx.agents and cannot degrade to child dispatch. (Boot the dsh-base composition.)"
+              )
+            }
+            const presets = optionalService<PresetsLike>(this.ctx, "agentPresets")
+            const presetId = args.preset !== undefined && String(args.preset).trim() !== "" ? String(args.preset).trim() : "bosun"
+            if (presets) {
+              try {
+                await presets.resolve(presetId)
+              } catch (err) {
+                throw new Error(
+                  `helm_peer_spawn: preset "${presetId}" failed roster preflight: ${err instanceof Error ? err.message : String(err)} — NOTHING was spawned. Pass a preset the deployment composes ("bosun", "helmsman", a capability id, or the default preset id).`
+                )
+              }
+            }
+
+            // ── WI binding + hat outfit preflight (dispatch-identical discipline) ──
+            let wiMeta: string | undefined
+            if (args.wi !== undefined && String(args.wi).trim() !== "") {
+              wiMeta = normaliseWiId(String(args.wi))
+              if (wiMeta === undefined) {
+                throw new Error(
+                  `helm_peer_spawn: invalid wi "${String(args.wi)}" — pass a board work item id like "WI-123" (case and zero-padding forgiven). Nothing was spawned.`
+                )
+              }
+            }
+            let hatSlugs: string[] = []
+            if (args.hat !== undefined && String(args.hat).trim() !== "") {
+              hatSlugs = [...new Set(String(args.hat).split(",").map((h) => normaliseHatId(h)).filter((h) => h !== ""))]
+              const bad = hatSlugs.find((h) => !isHatId(h))
+              if (bad !== undefined) {
+                throw new Error(
+                  `helm_peer_spawn: invalid hat id "${bad}" — hat ids are lowercase letters, digits, dashes (1-64 chars). Nothing was spawned.`
+                )
+              }
+            }
+            const resolvedHats = hatSlugs.map((h) => {
+              const read = readHat(this.directory, h)
+              if (!read) {
+                throw new Error(
+                  `helm_peer_spawn: hat "${h}" is not in the wardrobe — NOTHING was spawned. Run hive_hat_list for the current wardrobe ` +
+                    `(a hat your peer needs and nobody authored yet is its handover delta, not a spawn blocker).`
+                )
+              }
+              return { id: h, title: read.title, revision: read.revision }
+            })
+
+            // ── The model route (D1 discipline: explicit call arg, else inherit) ──
+            if (args.model !== undefined && String(args.model).trim() === "") {
+              throw new Error(`helm_peer_spawn: empty model override — pass "<provider>/<model-id>" or a bare "<model-id>"`)
+            }
+            // WI-124 — the inherit fix (live finding: peer/wi122-closeout):
+            // `inherit` resolved to NOTHING here and agents.create mints a
+            // session with no model route — its first turn fails. The
+            // peer pseudo-capability (peer/<mail>) carries no tier/env, so
+            // resolveModelRoute returns undefined for the omit-model call —
+            // which is the NORMAL Helmsman call. When no layer contributes,
+            // fall back to the HOST's agent default (agentDefaultModel
+            // .currentSelection() — the route a plain new session gets) and
+            // pass it EXPLICITLY as agentOptions; when even that yields
+            // nothing (no default configured), refuse LOUDLY before anything
+            // is spawned — a peer that cannot take its first turn is a
+            // dead session and a taken mail name.
+            let route = resolveModelRoute({
+              capabilityId: `peer/${mail}`,
+              callModel: args.model ? String(args.model) : undefined,
+              table: this.modelRoutes,
+            })
+            if (route === undefined) {
+              const defaulted = optionalService<{ currentSelection?: () => { provider?: string; model?: string } | null }>(
+                this.ctx,
+                "agentDefaultModel",
+              )?.currentSelection?.() ?? undefined
+              const provider = defaulted?.provider
+              const model = defaulted?.model
+              if (model !== undefined && model !== "") {
+                route = { model, ...(provider !== undefined && provider !== "" ? { provider } : {}), source: "agent-default" }
+                this.ctx.logger.info?.(`[model] peer/${mail}: ${provider ? `${provider}/` : ""}${model} (agent-default fallback — inherit mints an unrouted session)`)
+              } else {
+                throw new Error(
+                  `helm_peer_spawn: no model route resolved for this peer — inherit resolves to NOTHING on this deployment ` +
+                    `(no call model, no HIVE_MODEL_TIER_*/route table hit, peer pseudo-capabilities carry no declared tier, and no agent default is composed), ` +
+                    `and a peer session minted without a route fails its first turn (live finding: peer/wi122-closeout, 2026-12-06). ` +
+                    `Nothing was spawned. Re-call with model:"<provider>/<model-id>" (e.g. "berget/zai-org/GLM-5.3-Flash") — or compose an agent-default-model row in the profile first.`
+                )
+              }
+            }
+            const agentOptions = route
+              ? route.provider !== undefined
+                ? { provider: route.provider, model: route.model }
+                : { model: route.model }
+              : undefined
+            const routeLabel = route ? `${route.provider ? `${route.provider}/` : ""}${route.model} (${route.source})` : "inherit"
+            this.ctx.logger.info?.(`[model] peer/${mail}: ${routeLabel}`)
+
+            // ── Address book: the caller's station row + the peer row ──
+            // The spawner self-registers (the Helmsman IS a peer row — mail to
+            // its address is what later delivers reports into this session).
+            const coordinatorMailRow = peerByKey(this.directory, callerSessionId)
+            const coordinatorMail =
+              args.coordinator_mail !== undefined && String(args.coordinator_mail).trim() !== ""
+                ? normaliseMailName(String(args.coordinator_mail))
+                : (coordinatorMailRow?.mail ?? "helmsman")
+            const spawnerRes = registerPeer(this.directory, {
+              sessionId: callerSessionId,
+              mail: coordinatorMail,
+            })
+            if (!spawnerRes.ok) throw new Error(`helm_peer_spawn: ${spawnerRes.message}`)
+            // Mint the session id first so the mail-taken check (and the
+            // post-creation ledger row) bind the SAME identity; the session
+            // itself is created further down, after every earlier preflight.
+            const peerSessionId = `peer-${randomUUID()}`
+            const peerRes = registerPeer(this.directory, {
+              sessionId: peerSessionId,
+              mail,
+              parentSessionId: callerSessionId,
+              // WI-123 — the row records the composition it was minted with.
+              // The cold-peer wake (hivemind/message listener below) remounts
+              // the preset from this field on `agents.resume` — for the whole
+              // life of the peer program this field was MISSING from every
+              // row, so after any restart the cold resume ran unmounted, the
+              // gate saw a non-role composition (`composedPresetOf` →
+              // undefined) and the dormant deny mask hid the bosun's entire
+              // census (`hive_signal` refused "unknown tool", live finding:
+              // peer/wi124-close-verb turn 2, 2026-12-06). The row is the
+              // fast source; the session's own record remains the fallback
+              // (recordedPeerPreset) for rows this spawn predates.
+              ...(presets ? { preset: presetId } : {}),
+              ...(wiMeta !== undefined ? { wi: wiMeta } : {}),
+              ...(resolvedHats.length > 0
+                ? { hatRevs: Object.fromEntries(resolvedHats.map((h) => [h.id, h.revision])) }
+                : {}),
+            })
+            if (!peerRes.ok) throw new Error(`helm_peer_spawn: ${peerRes.message}`)
+
+
+            const label =
+              args.label !== undefined && String(args.label).trim() !== ""
+                ? String(args.label).trim()
+                : `peer/${mail}${wiMeta !== undefined ? ` · ${wiMeta}` : ""}`
+
+            let createdHandle: { agent: { id: string; session: unknown; followup: (m: unknown) => void } }
+            try {
+              createdHandle = await agents.create({
+                sessionId: peerSessionId,
+                meta: { cwd: this.directory, ...(presets ? { agentPreset: presetId } : {}) },
+                ...(agentOptions ? { agentOptions } : {}),
+                ...(presets
+                  ? {
+                      setup: async (agentCtx: unknown) => {
+                        await presets.mount(agentCtx, presetId)
+                      },
+                    }
+                  : {}),
+              })
+            } catch (err) {
+              // Roll the just-minted ledger row back, or the mail name would
+              // stay taken by a session that never existed.
+              const ledger = readChildrenLedger(this.directory)
+              if (ledger.children[peerSessionId]?.kind === "peer") {
+                delete ledger.children[peerSessionId]
+                writeChildrenLedger(this.directory, ledger)
+              }
+              throw new Error(`helm_peer_spawn: session creation failed — ${err instanceof Error ? err.message : String(err)}. Nothing was spawned (the ledger row rolled back; the mail name is free again).`)
+            }
+
+            // Workspace listing + title: best-effort polish, never load-bearing.
+            const workspaces = optionalService<WorkspaceRegistryLike>(this.ctx, "workspaceRegistry")
+            if (workspaces) {
+              try {
+                const ws = await workspaces.create(this.directory)
+                await ws.attachSession(peerSessionId)
+              } catch (err) {
+                this.ctx.logger.warn?.("[evolution] peer workspace attach failed (session still live)", {
+                  peerSessionId,
+                  error: String(err),
+                })
+              }
+            }
+            const titles = optionalService<SessionTitleLike>(this.ctx, "sessionTitle")
+            if (titles) {
+              try {
+                titles.rename((createdHandle.agent as { session: unknown }).session, label)
+              } catch {
+                // unpinned title is cosmetic
+              }
+            }
+
+            // The label rides the ledger row (helm_peers renders it; the dsh
+            // session title above is the operator-facing copy of the same).
+            updateChild(this.directory, peerSessionId, (p) => ({ ...p, label }))
+
+            // ── First turn: identity block + brief (+ hat outfit) ─────────────
+            // Rides the session log as the first user message — it survives
+            // restarts and compaction, exactly like a dispatched child's brief.
+            const identity = [
+              `You are \`${mail}\`, a peer bosun: an independent top-level DSH session spawned by the HELM Helmsman (session ${callerSessionId}).`,
+              `You do the task below end-to-end, using your own composition (preset "${presetId}") — work directly, verify at real seams, keep increments small.`,
+              `Your coordinator's mailbox: \`${coordinatorMail}\`. Report progress, questions, and the final result with hive_signal(recipient: "${coordinatorMail}", ...) — mail to that address is delivered into the Helmsman's session as a turn automatically (and you will receive replies the same way). You do NOT poll and are not polled.`,
+              wiMeta !== undefined ? `You are bound to board work item ${wiMeta}.` : "",
+              resolvedHats.length > 0 ? composeHatOutfitBlock(resolvedHats) : "",
+            ]
+              .filter(Boolean)
+              .join("\n\n")
+            createdHandle.agent.followup(
+              createMessage({
+                role: "user",
+                content: [{ type: "text", text: `${identity}\n\n---\n\n# Task\n\n${brief}` }],
+                source: { kind: "user" },
+              })
+            )
+
+            this.usageLog.append({
+              kind: "peer-spawn",
+              peer: peerSessionId,
+              mail,
+              preset: presetId,
+              parent: callerSessionId,
+              model: agentOptions?.model ?? null,
+              routeSource: route?.source ?? "inherit",
+            })
+
+            return (
+              `Peer spawned: \`${mail}\` — top-level session ${peerSessionId} (preset ${presetId}${presets ? "" : ", preset service absent — composed default"}).` +
+              (route ? ` Model route: ${routeLabel}.` : " Model route: inherit.") +
+              (wiMeta !== undefined ? ` Task binding: ${wiMeta}.` : "") +
+              (resolvedHats.length > 0 ? ` Hats: ${resolvedHats.map((h) => `${h.id}@${h.revision}`).join(", ")}.` : "") +
+              ` First turn started on the brief. Its turn activity lands in the dsh session list under "${label}".` +
+              ` Mail it with helm_peer_message(peer: "${mail}", ...) — reports reach you automatically via the mailbox; helm_peers lists the peer address book.`
+            )
+          },
+          output: TEXT_OUT,
+        })
+      )
+
+      // ── hive_peer_message ───────────────────────────────────────────────────
+      const messageTool = registerWithHelmAlias(
+        ctx.tools,
+        this.usageLog,
+        defineTool({
+          name: "hive_peer_message",
+          description:
+            "Send durable mail to a PEER session (any top-level session in the peer address book — spawn it with helm_peer_spawn, or list with helm_peers). " +
+            "The message is written to the hivemind mailbox FIRST (survives restarts), then delivered into the peer's session: live or cold, an idle peer's TURN STARTS with your message. " +
+            "Use for task briefs, steering, answers, and close-out instructions. The peer replies through the same mailbox — delivered into your session automatically.",
+          parameters: {
+            peer: {
+              type: "string",
+              required: true,
+              description: "The peer's mail identity (e.g. 'wi123-bosun'), its top-level session id, or 'peer/<mail>'. helm_peers lists both.",
+            },
+            message: {
+              type: "string",
+              required: true,
+              description: "The message body — what the peer should do with this turn.",
+            },
+            type: {
+              type: "string",
+              description: 'Mail type: "info" (default) | "question" | "result" | "request".',
+            },
+          },
+          execute: async (args, exec) => {
+            const callerSessionId = topCallerSession(exec)
+            if (!callerSessionId) {
+              throw new Error("helm_peer_message is a station surface: delegated children route through their coordinator.")
+            }
+            const peerQuery = String(args.peer ?? "").trim()
+            if (!peerQuery) throw new Error("helm_peer_message: empty peer — pass a mail name (helm_peers lists them) or a peer session id")
+            const message = String(args.message ?? "").trim()
+            if (!message) throw new Error("helm_peer_message: empty message — say what the peer should do with what it has")
+            const row = peerByKey(this.directory, peerQuery)
+            if (!row) {
+              throw new Error(
+                `helm_peer_message: no peer row matches "${peerQuery}" — spawn it with helm_peer_spawn (or check helm_peers). ` +
+                  `Subagent children are steered with hive_send, not this.`
+              )
+            }
+            const mailType = args.type === undefined ? "info" : (String(args.type) as "info" | "question" | "result" | "request")
+            if (!["info", "question", "result", "request"].includes(mailType)) {
+              throw new Error(`helm_peer_message: invalid type "${mailType}" — use info (default), question, result, or request.`)
+            }
+            const horn = optionalService<HivemindMailLike>(this.ctx, "hivemind")
+            if (!horn) {
+              throw new Error(
+                "helm_peer_message: no hivemind service in this composition — peer mail has no durable queue, so there is nothing honest to send. " +
+                  "(The mailbox plugin composes in the standard profile.)"
+              )
+            }
+            const sender = callerIdentity(callerSessionId)
+            const { filename, delivered } = horn.send(sender, row.mail ?? row.childId, mailType, message)
+            // The wake itself is the hivemind/message listener (constructor):
+            // it resolved this row, admitted the message into the peer's
+            // session, and marked the file delivered when accepted. `delivered`
+            // here is exactly that handshake's outcome.
+            appendPeerMailAudit(this.directory, {
+              sessionId: row.childId,
+              by: callerSessionId,
+              mailFrom: sender,
+              delivered,
+              file: filename,
+            })
+            this.usageLog.append({ kind: "peer-mail", peer: row.childId, mail: row.mail ?? row.childId, delivered, mailType })
+            return delivered
+              ? `Delivered live to \`${row.mail ?? row.childId}\` (${row.childId}) — mail ${filename}. An idle peer's turn starts with this message now; a running one sees it after its current step.`
+              : `Queued durably for \`${row.mail ?? row.childId}\` (${row.childId}) — mail ${filename} stays pending in its mailbox and is delivered on its next admit or live wake (restart-safe by construction).`
+          },
+          output: TEXT_OUT,
+        })
+      )
+
+      // ── hive_peers ──────────────────────────────────────────────────────────
+      const peersTool = registerWithHelmAlias(
+        ctx.tools,
+        this.usageLog,
+        defineTool({
+          name: "hive_peers",
+          description:
+            "List the PEER address book — every top-level bosun peer session this workspace tracks, with its mail identity, session id, preset, WI binding, worn hats, and lifecycle state. " +
+            "The address book helm_peer_message routes against (mail ↔ session mapping is durable). Subagent children are NOT here — hive_children lists those.",
+          parameters: {
+            status: {
+              type: "string",
+              description: 'Roster lifecycle filter (WI-122 grammar): "active" (default) | "archived" | "all".',
+            },
+          },
+          execute: async (args) => {
+            const status = args.status === undefined || String(args.status).trim() === "" ? "active" : String(args.status)
+            if (status !== "active" && status !== "archived" && status !== "all") {
+              throw new Error(`helm_peers: invalid status "${status}" — use "active" (default), "archived", or "all".`)
+            }
+            const peers = allPeers(this.directory).filter((p) => (status === "all" ? true : p.state === status))
+            if (peers.length === 0) {
+              return `No peer rows${status !== "all" ? ` with status "${status}"` : ""} — spawn one with helm_peer_spawn (brief + mail name).`
+            }
+            const lines = peers.map((p) => {
+              let line = `- \`${p.mail ?? "?"}\` — ${p.childId}`
+              if (p.label) line += ` — ${p.label}`
+              if (p.preset) line += ` · preset ${p.preset}`
+              if (p.wi) line += ` · ${p.wi}`
+              if (p.hats.length > 0) line += ` · hats:${p.hats.map((h) => `${h.hat}@${h.revAtDon}`).join(",")}`
+              if (p.parentSessionId && p.parentSessionId !== p.childId) line += ` · spawned by ${p.parentSessionId}`
+              line += p.state === "archived" ? ` · ARCHIVED${p.archivedAt ? ` ${p.archivedAt.slice(0, 10)}` : ""}` : ` · active`
+              return line
+            })
+            return [`Peer address book (${peers.length} row(s)${status !== "all" ? ` · status ${status}` : ""}):`, ...lines, "", "Mail a peer with helm_peer_message(peer: <mail>, message); reports from peers are delivered into your session automatically."].join("\n")
+          },
+          output: TEXT_OUT,
+        })
+      )
+
+      return () => {
+        spawnTool()
+        messageTool()
+        peersTool()
+      }
+    })
+
+    // ── WI-122 — hats self-serve + child lifecycle ───────────────────────────
+    // The hat wardrobe is the role-dossier store (lib/hats.ts: CAS revision
+    // control); the child registry (lib/child-registry.ts) tracks who wears
+    // what and the active→archived roster lifecycle. Wearer notification rides
+    // the hivemind mailbox (durable, file-first, cross-restart) through the
+    // onWrite callback on writeHat — the CAS core lives in the store, the
+    // transport here, never the reverse.
+    ctx.effect(() => {
+      // The hivemind service face the notifications need (optional — a
+      // standalone evolution install degrades to store-only writes, reported,
+      // never thrown; same W-090 law as the dream-archive probe).
+      interface HivemindMailLike {
+        send: (
+          sender: string,
+          recipient: string,
+          type: "question" | "info" | "result" | "request",
+          content: string,
+          groupId?: string,
+        ) => { filename: string; delivered: boolean }
+      }
+
+      /**
+       * The caller identity for wear/handover stamps — mirrors
+       * @hive/dsh-hivemind/src/index.ts resolveCaller EXACTLY (worker = the
+       * agent's id when it is not a bare-session uuid, else the coordinator
+       * address). Deliberately duplicated: hivemind does not export it and a
+       * cross-package import would invert the family boundary; the mirror is
+       * called out in both files' comments to keep in step.
+       */
+      const resolveCallerIdentity = (exec: { agent?: unknown }): { sessionID: string; worker: string } => {
+        const agent = exec.agent as { session?: { id?: string }; id?: string } | undefined
+        const sessionID = agent?.session?.id ?? agent?.id ?? "unknown-session"
+        const rawId = agent?.id
+        const worker = rawId && !rawId.startsWith("session-") ? rawId : "_coordinator"
+        return { sessionID, worker }
+      }
+
+      /** The write-stamp identity: a real mailbox identity, else the session id. */
+      const stampWriter = (sessionID: string, worker: string): string =>
+        worker !== "_coordinator" ? worker : sessionID || "unknown"
+
+      /** Hivemind-mailbox notice to every active wearer except the writer. */
+      const notifyHatWearers = (
+        ev: { hatId: string; fromRev: number; toRev: number; writer: string; note: string },
+        writerSessionID: string,
+      ): { notified: string[]; failed: string[] } => {
+        const notified: string[] = []
+        const failed: string[] = []
+        const wearers = activeWearersOf(this.directory, ev.hatId)
+        if (wearers.length === 0) return { notified, failed }
+        const horn = optionalService<HivemindMailLike>(ctx, "hivemind")
+        const content =
+          `[hat moved] hat "${ev.hatId}" revision ${ev.fromRev}→${ev.toRev} (writer ${ev.writer}${ev.note ? `, note: ${ev.note}` : ""}). ` +
+          `You are wearing this hat: re-read it (helm_hat_read) before relying on it, and BEFORE your handover write merge your delta against the fresh revision ` +
+          `(write with expectedRevision ${ev.toRev}). Archived Bosuns get no notice; on resume re-read all your hats.`
+        for (const w of wearers) {
+          if (w.childId === writerSessionID || (w.mail !== undefined && w.mail === ev.writer)) continue
+          const recipient = w.mail ?? w.childId
+          if (!horn) {
+            failed.push(`${recipient} (no hivemind service in this composition — the notice is undelivered)`)
+            continue
+          }
+          try {
+            const r = horn.send(ev.writer, recipient, "info", content)
+            notified.push(`${recipient} (${r.delivered ? "delivered live" : "queued"})`)
+          } catch (err) {
+            failed.push(`${recipient} (${err instanceof Error ? err.message : String(err)})`)
+          }
+        }
+        return { notified, failed }
+      }
+
+      const hatListTool = registerWithHelmAlias(
+        ctx.tools,
+        this.usageLog,
+        defineTool({
+          name: "hive_hat_list",
+          description:
+            "List the CURRENT hat wardrobe — every role dossier with its revision. Live: hats authored by another bosun mid-task appear here immediately (re-list any time; discovery is never one-shot at spawn). " +
+            "Wear one with helm_hat_don (it records the worn set on your child metadata and returns the read pointer), read with helm_hat_read, author/update with helm_hat_write.",
+          parameters: {},
+          output: TEXT_OUT,
+          execute: async () => {
+            const hats = listHats(this.directory)
+            if (hats.length === 0) {
+              return (
+                "The wardrobe is empty — no hats exist yet. First engagement in a new domain authors the hat " +
+                "(helm_hat_write, expectedRevision 0, with a `title`)."
+              )
+            }
+            const lines = [
+              `Wardrobe: ${hats.length} hat(s) — revisions are the CAS token for helm_hat_write.`,
+              "",
+            ]
+            for (const h of hats) {
+              const wearers = activeWearersOf(this.directory, h.id)
+              const wornNote = wearers.length > 0
+                ? ` worn by ${wearers.map((w) => `${w.wi ?? w.childId.slice(0, 8)} @${w.revAtDon}`).join(", ")}`
+                : ` unworn`
+              lines.push(`- ${h.id} @ rev ${h.revision} — ${h.title}${wornNote}`)
+              lines.push(`    updated ${h.updated.slice(0, 16).replace("T", " ")} · last writers: ${h.writers.slice(-2).join(" | ") || "(none stamped)"}`)
+              lines.push(`    ${h.excerpt}`)
+            }
+            lines.push("", "Don: helm_hat_don(hat) · read: helm_hat_read(hat) · update: helm_hat_write (expectedRevision = the rev above; 0 creates).")
+            return lines.join("\n")
+          },
+        }),
+      )
+
+      const hatReadTool = registerWithHelmAlias(
+        ctx.tools,
+        this.usageLog,
+        defineTool({
+          name: "hive_hat_read",
+          description:
+            "Read one hat dossier in full — returns the revision alongside the text (invariant: every read carries the revision; every write declares the revision it is based on). " +
+            "Wearing a hat means having read it; re-read after any change notice and before your handover write.",
+          parameters: {
+            hat: reqStr("Hat id (from helm_hat_list)"),
+          },
+          output: TEXT_OUT,
+          execute: async (args) => {
+            const id = normaliseHatId(String(args.hat ?? ""))
+            if (!isHatId(id)) {
+              return `Refused: "${String(args.hat ?? "")}" is not a hat id (lowercase [a-z0-9-], 1-64 chars). Run helm_hat_list for the wardrobe.`
+            }
+            const read = readHat(this.directory, id)
+            if (!read) {
+              return `No hat "${id}". Run helm_hat_list for the current wardrobe — new hats authored by other bosuns appear there the moment they land.`
+            }
+            const head = [
+              `hat: ${read.hat}`,
+              `revision: ${read.revision}`,
+              `title: ${read.title}`,
+              `updated: ${read.updated}`,
+              ...(read.writers.length > 0 ? [`writers:`, ...read.writers.slice(-3).map((w) => `  - ${w}`)] : []),
+              ...(read.malformed ? [`(MALFORMED FRONTMATTER — metadata block missing; treat with care)`] : []),
+              "---",
+            ]
+            return `${head.join("\n")}\n${read.body}\n${"---"}\nRevision ${read.revision}. Any update must carry expectedRevision: ${read.revision} (re-read + merge first if yours is older).`
+          },
+        }),
+      )
+
+      const hatWriteTool = registerWithHelmAlias(
+        ctx.tools,
+        this.usageLog,
+        defineTool({
+          name: "hive_hat_write",
+          description:
+            "Write a hat dossier (CAS). You supply the COMPLETE new body; the store stamps title/revision/updated/writer. " +
+            "expectedRevision is REQUIRED: the revision your write is based on (0 = create a new hat — first engagement authors its hat). " +
+            "A stale base is REFUSED with the current revision named: re-read the hat, merge your delta against THAT text, and write again — no blind last-writer-wins, ever. " +
+            "Every active wearer of the hat is notified via the hivemind mailbox (hat X moved rev N→M; re-read).",
+          parameters: {
+            hat: reqStr("Hat id (lowercase [a-z0-9-])"),
+            expectedRevision: num(
+              "REQUIRED: the revision this write is based on. 0 = create a new hat. Run helm_hat_read first — a stale base is refused, never merged.",
+            ),
+            body: reqStr(
+              "The complete new dossier BODY (everything after the metadata block — the store stamps the metadata). Empty is refused.",
+            ),
+            title: str("The one-line hat title (REQUIRED when creating, optional when updating — omit to keep the current title)."),
+            note: str("One-line note recorded with your writer stamp (e.g. 'handover delta for WI-122: sector alarm panel added')."),
+          },
+          output: TEXT_OUT,
+          execute: async (args, exec) => {
+            const { sessionID, worker } = resolveCallerIdentity(exec)
+            // The body the tool accepts is markdown prose; the model may still
+            // try to hand-write a frontmatter block — strip a leading one so
+            // the store's metadata stays authoritative.
+            let body = String(args.body ?? "")
+            const fm = body.match(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/)
+            if (fm) body = body.slice(fm[0].length)
+            const result = writeHat(this.directory, String(args.hat ?? ""), {
+              expectedRevision: typeof args.expectedRevision === "number" ? args.expectedRevision : Number.NaN,
+              body,
+              writer: stampWriter(sessionID, worker),
+              ...(typeof args.note === "string" && args.note.trim() !== "" ? { note: args.note } : {}),
+              ...(typeof args.title === "string" && args.title.trim() !== "" ? { title: args.title } : {}),
+              onWrite: (ev) => notifyHatWearers(ev, sessionID),
+            })
+            if (!result.ok) return result.message
+            const after = readHat(this.directory, result.hatId)
+            return (
+              `Written: hat "${result.hatId}" revision ${result.revision} (updated ${after?.updated.slice(0, 19).replace("T", " ")}). ` +
+              `Your handover checklist reads the wore-set from your child metadata — don it if you are not the author-with-the-hat-off: helm_hat_don(hat:"${result.hatId}"). ` +
+              `Hand edits of the .md do NOT bump the revision — always write through this tool.`
+            )
+          },
+        }),
+      )
+
+      const hatDonTool = registerWithHelmAlias(
+        ctx.tools,
+        this.usageLog,
+        defineTool({
+          name: "hive_hat_don",
+          description:
+            "Don a hat: records it in YOUR worn set (child metadata — the handover checklist and the roster read it) and returns the read pointer. " +
+            "Self-serve at any point in the task: dispatch-time hats are the initial outfit, never a ceiling; uncharted waters you shaped get AUTHORED at handover, not feared. " +
+            "A coordinator can also hand a (newly authored) hat to a running child: pass child:<session id> — the child continues in the same session, no respawn.",
+          parameters: {
+            hat: reqStr("Hat id (from helm_hat_list)"),
+            child: str(
+              "Optional: don on behalf of THIS child session id (coordinator hands a hat to a running child). Omit = self (don onto the calling session).",
+            ),
+          },
+          output: TEXT_OUT,
+          execute: async (args, exec) => {
+            const { sessionID, worker } = resolveCallerIdentity(exec)
+            const hatRaw = String(args.hat ?? "")
+            const hatId = normaliseHatId(hatRaw)
+            if (!isHatId(hatId)) {
+              return `Refused: "${hatRaw}" is not a hat id (lowercase [a-z0-9-], 1-64 chars). Run helm_hat_list for the wardrobe.`
+            }
+            const read = readHat(this.directory, hatId)
+            if (!read) {
+              return `No hat "${hatId}" to don. Run helm_hat_list — mid-task discovery is expected; a domain with no hat yet is YOUR handover delta (helm_hat_write, expectedRevision 0).`
+            }
+            const target = args.child === undefined || String(args.child).trim() === "" ? sessionID : String(args.child).trim()
+            if (target === sessionID) {
+              // self-don: the wearer records its mailbox identity so hat-change
+              // notices reach it (dispatch cannot know this id in advance).
+              const r = donHat(this.directory, { childId: target, hat: hatId, revAtDon: read.revision, via: "self", by: stampWriter(sessionID, worker), mail: worker })
+              if (!r.ok) return r.message
+              return (
+                `Hat "${hatId}" donned (self) at revision ${read.revision} — you are now wearing it, and the worn set rides your child metadata. ` +
+                `Read it now: helm_hat_read(hat:"${hatId}"). You will be notified via the hivemind mailbox if it moves.`
+              )
+            }
+            // steered-don: the caller must be the child's dispatcher (or the
+            // child itself — treated above).
+            const rec = readChildrenLedger(this.directory).children[target]
+            if (rec === undefined) {
+              return `Refused: ${target} has no child-registry record — hats ride dispatch metadata (children dispatched via helm_crew_dispatch). Nothing was recorded.`
+            }
+            if (rec.parentSessionId !== undefined && rec.parentSessionId !== sessionID) {
+              return `Refused: only the session that dispatched ${target} can hand it a hat (its dispatcher is ${rec.parentSessionId}).`
+            }
+            const r = donHat(this.directory, { childId: target, hat: hatId, revAtDon: read.revision, via: "steered", by: stampWriter(sessionID, worker) })
+            if (!r.ok) return r.message
+            return (
+              `Hat "${hatId}" handed to ${target} (steered) at revision ${read.revision} — worn set updated on its registry record. ` +
+              `The child picks it up on its next turn: point it at helm_hat_read(hat:"${hatId}") to sail on.`
+            )
+          },
+        }),
+      )
+
+      const archiveTool = registerWithHelmAlias(
+        ctx.tools,
+        this.usageLog,
+        defineTool({
+          name: "hive_crew_archive",
+          description:
+            "Archive a finished child: move it active → archived in the roster. The session PERSISTS on disk and stays resumable (helm_crew_send still cold-resumes it; its WI linkage and worn hats stay on the record) — it just leaves the default roster. " +
+            "This is the done-of-the-bosun: spawn on task start, archive when the task's part is done. Audit-logged.",
+          parameters: {
+            child: reqStr("The child's durable session id (helm_crew_children lists them)"),
+            reason: str("Optional reason (recorded on the audit trail + roster row)."),
+          },
+          output: TEXT_OUT,
+          execute: async (args, exec) => {
+            const { sessionID } = resolveCallerIdentity(exec)
+            const childId = String(args.child ?? "").trim()
+            if (!childId) return "Refused: pass the child's durable session id (helm_crew_children)."
+            const rec = readChildrenLedger(this.directory).children[childId]
+            if (rec === undefined) {
+              return `Refused: ${childId} has no child-registry record (children dispatched before the registry cannot be archived). Nothing was changed.`
+            }
+            if (rec.parentSessionId !== undefined && rec.parentSessionId !== sessionID) {
+              return `Refused: only the dispatching session archives its own child (dispatcher of ${rec.childId.slice(0, 8)}… is ${rec.parentSessionId}).`
+            }
+            const r = archiveChild(this.directory, {
+              childId,
+              by: sessionID,
+              ...(typeof args.reason === "string" && args.reason.trim() !== "" ? { reason: args.reason } : {}),
+            })
+            if (!r.ok) return r.message
+            const hats = r.record.hats.length > 0 ? ` worn hats: ${r.record.hats.map((h) => `${h.hat}@${h.revAtDon}`).join(", ")}` : ""
+            return (
+              `Archived ${r.record.childId.slice(0, 8)}…${r.record.wi ? ` (bound to ${r.record.wi})` : ""}${hats}. ` +
+              `Off the default roster (helm_crew_children status:"archived"|"all" shows it; it stays resumable — helm_crew_send cold-resumes it; its handover checklist stays on the record). Audit entry appended.`
+            )
+          },
+        }),
+      )
+
+      const restoreTool = registerWithHelmAlias(
+        ctx.tools,
+        this.usageLog,
+        defineTool({
+          name: "hive_crew_restore",
+          description:
+            "Restore an archived child to the active roster (e.g. its task reopened — the whole reason archive keeps the session resumable). Back on helm_crew_children default; the Wi linkage and worn hats are untouched; audit-logged.",
+          parameters: {
+            child: reqStr("The child's durable session id (helm_crew_children status:\"archived\" lists them)"),
+            reason: str("Optional reason (recorded on the audit trail)."),
+          },
+          output: TEXT_OUT,
+          execute: async (args, exec) => {
+            const { sessionID } = resolveCallerIdentity(exec)
+            const childId = String(args.child ?? "").trim()
+            if (!childId) return "Refused: pass the child's durable session id."
+            const rec = readChildrenLedger(this.directory).children[childId]
+            if (rec === undefined) {
+              return `Refused: ${childId} has no child-registry record. Nothing was changed.`
+            }
+            if (rec.parentSessionId !== undefined && rec.parentSessionId !== sessionID) {
+              return `Refused: only the dispatching session restores its own child (dispatcher is ${rec.parentSessionId}).`
+            }
+            const r = restoreChild(this.directory, { childId, by: sessionID, ...(typeof args.reason === "string" && args.reason.trim() !== "" ? { reason: args.reason } : {}) })
+            if (!r.ok) return r.message
+            return `Restored ${r.record.childId.slice(0, 8)}… to the active roster${r.record.wi ? ` (bound to ${r.record.wi})` : ""}. Its session persists as always — helm_crew_send works as before. Audit entry appended.`
+          },
+        }),
+      )
+
+      return () => { hatListTool(); hatReadTool(); hatWriteTool(); hatDonTool(); archiveTool(); restoreTool() }
     })
 
     // ── hive_doctrine (TOKEN-ECONOMY D6) ──────────────────────────────────────
@@ -2258,6 +3520,7 @@ export class Evolution extends Service {
     ctx.effect(() => {
       const doctrine = registerWithHelmAlias(
         ctx.tools,
+        this.usageLog,
         defineTool({
           name: "hive_doctrine",
           description:
@@ -2352,6 +3615,7 @@ export class Evolution extends Service {
     // drops both, and the consumption gate applies to both.
     disposer = registerWithHelmAlias(
       agentCtx.tools,
+      this.usageLog,
       defineTool({
         name,
         description,
@@ -2453,9 +3717,72 @@ export class Evolution extends Service {
     const presets = optionalService<{ composedPreset(ctx: unknown): string | undefined }>(this.ctx, "agentPresets")
     try {
       return presets?.composedPreset(agent.ctx)
-    } catch {
-      // A half-mounted registry must not break the ordinary gate path.
+    } catch (err) {
+      // A half-mounted registry must not break the ordinary gate path — the
+      // degraded answer stays `undefined` (non-role), but a swallowed read
+      // that FLIPS A GATE DECISION must never be invisible (WI-123, live
+      // mechanism: exactly this degradation is what masked a cold-resumed
+      // role bosun's census). Loud one-line warn, nothing else changes.
+      this.ctx.logger.warn?.(
+        "[evolution] composedPreset read failed — the gate will treat this agent as NON-role (a HELM role composition whose read throws loses its exemption here)",
+        { error: err instanceof Error ? err.message : String(err) },
+      )
       return undefined
+    }
+  }
+
+  /**
+   * The preset a persisted peer session records about itself (WI-123 cold
+   * wake fallback for ledger rows that predate the row's `preset` field).
+   * ONE canonical truth, the read dsh's own ApiSession resume path makes:
+   * the all-projections observation's `agentPreset` value (registered from
+   * the session header at creation, advanced by `agent-preset/selected`),
+   * with the header itself as the unprojected fallback. Returns undefined
+   * when neither the session query service nor the value is available — the
+   * caller logs that loudly (resuming unmounted is the bug this unblocks).
+   */
+  private async recordedPeerPreset(peerSessionId: string): Promise<string | undefined> {
+    // Observation leases are caller-owned (the session-query contract — a
+    // prepared session stays pinned until the lease drops). `Symbol.dispose`
+    // is read dynamically: the disposable lib is not in this package's TS
+    // surface, and the runtime symbol is what the contract actually ships
+    // (absent at runtime → no drop; the observation reader's LRU/ref-count
+    // bound the pin either way).
+    const DISPOSE = (Symbol as { dispose?: symbol }).dispose
+    type Observation = {
+      header?: { agentPreset?: unknown }
+      projections?: { values?: Record<string, unknown> }
+    }
+    const sq = optionalService<{
+      observeSession(sessionId: string, options?: { projectionMode?: "all" | "none" }): Promise<Observation>
+    }>(this.ctx, "sessionQuery")
+    if (sq?.observeSession === undefined) return undefined
+    let observation: Observation | undefined
+    try {
+      observation = await sq.observeSession(peerSessionId)
+    } catch {
+      // A missing/corrupt/rotating session is an honest absence: the
+      // caller's loud warn covers it — this fallback must not throw out of
+      // the hivemind/message emitter.
+      return undefined
+    }
+    try {
+      const projected = observation?.projections?.values?.agentPreset
+      if (typeof projected === "string" && projected !== "") return projected
+      const headered = observation?.header?.agentPreset
+      if (typeof headered === "string" && headered !== "") return headered
+      return undefined
+    } finally {
+      if (observation !== undefined && DISPOSE !== undefined) {
+        const drop = (observation as unknown as Record<PropertyKey, unknown>)[DISPOSE]
+        if (typeof drop === "function") {
+          try {
+            drop.call(observation)
+          } catch {
+            // A failed lease release must never fail the wake.
+          }
+        }
+      }
     }
   }
 
@@ -2682,6 +4009,41 @@ export class Evolution extends Service {
     this.ctx.emit("hive/capability-used", capabilityName, sessionId)
   }
 
+  /**
+   * WI-122 — stamp the dispatch into the child-registry ledger (task/hat
+   * binding + roster lifecycle state). Best-effort by construction: registry
+   * trouble must never fail a started child (the roster would still show the
+   * session; the binding metadata would simply be absent). The audit entry is
+   * written by registerChild.
+   */
+  registerDispatchChildLedger = (init: {
+    childId: string
+    address: string
+    label: string
+    parentSessionId?: string
+    shape?: "resident" | "one-shot"
+    wi?: string
+    hatRevs?: Record<string, number>
+  }): ChildRecord => {
+    try {
+      return registerChild(this.directory, init)
+    } catch (err) {
+      this.ctx.logger?.warn?.("[evolution] child-registry stamp failed (dispatch proceeded)", {
+        childId: init.childId,
+        err: err instanceof Error ? err.message : String(err),
+      })
+      // Return a synthetic non-persisted record — callers only read normal fields.
+      return {
+        childId: init.childId,
+        address: init.address,
+        label: init.label,
+        hats: [],
+        state: "active",
+        dispatchedAt: new Date().toISOString(),
+      }
+    }
+  }
+
   /** Run the energy tick. Guarded: skips if already ran today or no usage. */
   tick = (): { results: TickResult[]; warnings: TickResult[]; skipped: boolean } =>
     tickEnergy(this.directory)
@@ -2810,7 +4172,7 @@ export class Evolution extends Service {
         text:
           "Decline recorded: an empty `capabilities` array is an explicit decline of the awakening's spawn approval " +
           "— 0 entries requested, 0 manifested, nothing to correct. The summon is consumed and retracted; " +
-          "no further spawning is possible through hive_awaken_spawn.",
+          "no further spawning is possible through helm_awaken_spawn.",
       }
     }
     if (!Array.isArray(list)) {
@@ -2829,7 +4191,7 @@ export class Evolution extends Service {
         consumed: false,
         text:
           "HIVE awakening manifests: refused — no payload was processed.\n\n" +
-          `✗ refused (payload): the \`hive_awaken_spawn\` tool needs a NON-EMPTY \`capabilities\` array of entry objects; ` +
+          `✗ refused (payload): the \`helm_awaken_spawn\` tool needs a NON-EMPTY \`capabilities\` array of entry objects; ` +
           `${received} — ${CANONICAL_SPAWN_ENTRY}. ` +
           "(An empty `capabilities: []` would instead be recorded as an explicit decline.)",
       }
@@ -2906,7 +4268,7 @@ export class Evolution extends Service {
     const open = store.mutations.filter((m) => m.status === "proposed" || m.status === "approved")
     const closed = store.mutations.filter((m) => m.status === "applied" || m.status === "voided")
     if (open.length === 0 && closed.length === 0) {
-      lines.push("  (no mutation records — an approved charter mutation is carried to hive_evolve_apply with its proposal text, operator approval words verbatim, and evidence)")
+      lines.push("  (no mutation records — an approved charter mutation is carried to helm_evolve_apply with its proposal text, operator approval words verbatim, and evidence)")
       return lines.join("\n")
     }
     for (const m of [...open, ...closed]) {
@@ -2963,7 +4325,7 @@ export class Evolution extends Service {
         consumed: false,
         text:
           "✗ refused: missing mutation `id` (a slug like 'retrain-orchestrator-charter-p2'). Nothing was written. " +
-          "Re-call with id/target/approval; the queue view from hive_evolve lists pending ids.",
+          "Re-call with id/target/approval; the queue view from helm_evolve lists pending ids.",
       }
     }
     const target = typeof args.target === "string" ? args.target.trim() : ""
@@ -3176,7 +4538,7 @@ export class Evolution extends Service {
             consumed: false,
             text:
               `✗ refused: id "${String(raw)}" is not a work-item id (WI-<digits>; case and zero-padding are forgiven). ` +
-              `Nothing was written. Re-call with id:"WI-024" — hive_board_list lists ids.`,
+              `Nothing was written. Re-call with id:"WI-024" — helm_chart_list lists ids.`,
           },
         }
       }
@@ -3204,7 +4566,7 @@ export class Evolution extends Service {
           consumed: false,
           text:
             `✗ refused: no work item ${id} exists on this board. Nothing was written. ` +
-            `Re-call with the corrected id (hive_board_list lists ids; done items need status:"all").`,
+            `Re-call with the corrected id (helm_chart_list lists ids; done items need status:"all").`,
         },
       }
     }
@@ -3250,12 +4612,23 @@ export class Evolution extends Service {
         ...(reason ? { note: reason } : {}),
       })
       if (!r.ok) return { consumed: true, text: `✗ refused (${r.reason}): ${r.detail} — nothing was written.` }
+      // WI-122 — the handover advisory (spec decision: advisory-with-log ONLY,
+      // never a hard gate). Composed from artifacts (registry + hat store +
+      // residue journals), appended to the close receipt, and logged. The
+      // transition itself is never blocked by this path.
+      const advisory = formatHandoverAdvisory(handoverChecklist(this.directory, r.item.id))
+      try {
+        this.ctx.logger?.info?.("[board-close] handover advisory appended", { item: r.item.id })
+      } catch {
+        // the advisory text itself is the load-bearing surface; logging is best-effort
+      }
       return {
         consumed: true,
         text:
           `✓ closed ${r.item.id} ("${r.item.title}"): ${item.status} → done, badged done_without_dream (§5.4 — this completion has no dream, no artifacts, and the badge says so in the history).` +
           (reason ? ` Reason recorded on the transition: "${reason}".` : " No reason line was given.") +
-          ` Transition signed by:${this.boardSignedBy("board-close", input.sessionId)}. Ownership is UNCHANGED — /board-release ${r.item.id} frees this session to bind new work.`,
+          ` Transition signed by:${this.boardSignedBy("board-close", input.sessionId)}. Ownership is UNCHANGED — /board-release ${r.item.id} frees this session to bind new work.` +
+          `\n\n${advisory}`,
       }
     })()
   }
@@ -3360,7 +4733,7 @@ export class Evolution extends Service {
         consumed: true,
         text:
           `✓ nothing to reopen: ${item.id} ("${item.title}") is ${item.status} — a queued item was never closed. ` +
-          `The summon is spent; opening a queued item is hive_board_bind's job, not a reopen.`,
+          `The summon is spent; opening a queued item is helm_chart_bind's job, not a reopen.`,
       }
     }
     if (item.owner_session !== null && item.owner_session !== input.sessionId) {
@@ -3583,7 +4956,7 @@ export const BUILTIN_AGENTS: Record<string, BuiltinAgentDef> = {
 export function parseDispatchTarget(spec: string): { kind: "builtin" | "capability"; id: string } {
   const trimmed = spec.trim()
   if (!trimmed) {
-    throw new Error(`hive_dispatch: empty address — pass "capability/<name>", "builtin/<id>", or a bare "<name>"`)
+    throw new Error(`helm_crew_dispatch: empty address — pass "capability/<name>", "builtin/<id>", or a bare "<name>"`)
   }
   if (trimmed.startsWith("builtin/")) {
     const id = trimmed.slice("builtin/".length)
@@ -3623,6 +4996,46 @@ export function composeDispatchLabel(address: string, label?: string, shape?: Di
 }
 
 /**
+ * WI-122 — the task/hat metadata carriers on the durable label: the address
+ * stays the prefix (that contract is load-bearing — see composeDispatchLabel),
+ * the caller's label stays next, and the binding tail (board item, dispatch
+ * hats) is appended last. `labels carry WI-id + hats` is the spec's display
+ * invariant: hive_children and the DSH session list read the label, so the
+ * binding rides where every existing viewer already looks.
+ */
+export function composeDispatchMetaLabel(
+  address: string,
+  label: string | undefined,
+  meta: { wi?: string; hats?: readonly string[] },
+  shape?: DispatchShape,
+): string {
+  const base = composeDispatchLabel(address, label, shape)
+  const parts: string[] = []
+  if (meta.wi) parts.push(meta.wi)
+  if (meta.hats && meta.hats.length > 0) parts.push(`hats:${meta.hats.map((h) => normaliseHatId(h)).join("+")}`)
+  return parts.length > 0 ? `${base} · ${parts.join(" · ")}` : base
+}
+
+/**
+ * WI-122 — the dispatch-time hat outfit block (dispatch injects the initial
+ * pointers, self-serve extends it mid-task). Rides the task prompt so the
+ * child learns its outfit + the don contract before its first step.
+ */
+function composeHatOutfitBlock(
+  resolved: Array<{ id: string; title: string; revision: number }>,
+): string {
+  const lines = [
+    `# Hats for this task (initial outfit — dispatch-time is never a ceiling)`,
+    "",
+    ...resolved.map((h) => `- ${h.id} @ revision ${h.revision} — ${h.title}`),
+    "",
+    `Wear + read them now: call helm_hat_don for each (it records your worn set on your child metadata and returns the read pointer), then helm_hat_read. The worn set is what the handover checklist and the roster display.`,
+    `Mid-task drift into new domains: helm_hat_list always reflects the CURRENT wardrobe — don what exists (helm_hat_don), and when nothing exists for a domain you shaped, AUTHOR it at handover (helm_hat_write, expectedRevision 0 for a new hat; re-read + merge, then write against the fresh revision for an existing one).`,
+  ]
+  return lines.join("\n")
+}
+
+/**
  * Capability names owned by the plugin itself. With dispatch addressing this
  * guard has ONE job left: `/spawn` never manifests a capability whose name
  * would read as the built-in to muscle memory and tooling written before the
@@ -3652,7 +5065,7 @@ export function assertCapabilityNameUsable(name: string): void {
 export function parseModelSpec(modelSpec: string): { provider?: string; model: string } {
   const trimmed = modelSpec.trim()
   if (!trimmed) {
-    throw new Error(`hive_dispatch: empty model override — pass "<provider>/<model-id>" or a bare "<model-id>"`)
+    throw new Error(`helm_crew_dispatch: empty model override — pass "<provider>/<model-id>" or a bare "<model-id>"`)
   }
   const slash = trimmed.indexOf("/")
   if (slash === -1) return { model: trimmed }
@@ -3706,6 +5119,47 @@ export { resolveCapabilityMaterial } from "./lib/material.js"
 // future consumer that needs pair-by-name enumeration without the service).
 export { pairCapabilityEntries } from "./lib/roster.js"
 export type { CapabilityDirEntry } from "./lib/roster.js"
+// WI-122: the hat store, child registry and handover checklist — exported for
+// the tests and any future consumer (the UI surface reads the ledgers, never
+// through the service).
+export {
+  listHats,
+  readHat,
+  writeHat,
+  hatSummary,
+  renderHatFrontmatter,
+  parseHatFile,
+  normaliseHatId,
+  isHatId,
+  hatsDir,
+  HATS_DIRNAME,
+} from "./lib/hats.js"
+export type { HatSummary, HatRead, HatWriteInput, HatWriteEvent, HatWriteResult, HatFrontmatter } from "./lib/hats.js"
+export {
+  readChildrenLedger,
+  writeChildrenLedger,
+  updateChild,
+  registerChild,
+  donHat,
+  archiveChild,
+  restoreChild,
+  appendChildAudit,
+  activeWearersOf,
+  childrenOfWi,
+  normaliseWiId,
+  childrenLedgerPath,
+  childrenAuditPath,
+} from "./lib/child-registry.js"
+export type {
+  ChildRecord,
+  ChildrenLedger,
+  ChildLifecycle,
+  HatDonVia,
+  WornHat,
+  ChildAuditEvent,
+} from "./lib/child-registry.js"
+export { handoverChecklist, formatHandoverAdvisory, hasDreamResidue } from "./lib/handover.js"
+export type { HandoverCheck } from "./lib/handover.js"
 // TOKEN-ECONOMY D1: the tier-routing surface — exported for the dispatch
 // tests and for any future consumer that needs to resolve routes without
 // booting the service.

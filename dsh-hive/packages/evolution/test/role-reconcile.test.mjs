@@ -56,11 +56,10 @@ fs.mkdirSync(path.join(FIX, ".helm/agents/capabilities"), { recursive: true })
 
 const ctx = new Context()
 const { createRequire } = await import("node:module")
-// Resolve every dsh service from the PINNED web-profile store (0.2.2-rc.2):
-// the profile's top-level hoist can carry a STALE dsh-tools (0.1.6-alpha.1)
-// whose ToolsService lacks definitions() — the store path is corridor truth.
-const WEBAPP_ROOT = "/root/.local/share/pnpm/store/v11/links/@deepseek-ai/dsh-web-app/0.2.2-rc.2/8ea328560c227e75055bbfc9ecb3cd63f8ba08c6f4a4d79ad5a4c45191ff119b/node_modules/@deepseek-ai/dsh-web-app"
-const reqWeb = createRequire(path.join(WEBAPP_ROOT, "package.json"))
+// Resolve every dsh service from THIS package's pinned corridor (0.3.0-rc.2):
+// a profile hoist can carry a STALE dsh-tools whose ToolsService lacks
+// getAll() — the workspace resolution is corridor truth.
+const reqWeb = createRequire(path.join(HERE, "..", "package.json"))
 const SPMod = reqWeb("@deepseek-ai/dsh-system-prompt")
 const SP = SPMod.default ?? SPMod.SystemPrompt
 const ToolsMod = reqWeb("@deepseek-ai/dsh-tools")
@@ -69,9 +68,14 @@ const CmdMod = reqWeb("@deepseek-ai/dsh-commands")
 const Commands = CmdMod.default ?? CmdMod.CommandRuntime
 const SubMod = reqWeb("@deepseek-ai/dsh-subagent")
 const Subagents = SubMod.default ?? SubMod.SubagentRuntime
+// The 0.3.0 corridor's root-registry rules: getAll()/get() read the selected
+// root, and the shipped base bundle mounts the native one. Do the same here.
+const RegMod = reqWeb("@deepseek-ai/dsh-tool-registry-native")
+const NativeToolRegistry = RegMod.default ?? RegMod.NativeToolRegistry
 
 new SP(ctx, { includeHarnessIdentity: true, includeRuntimeContext: false, persona: "gate" })
 new Tools(ctx, {})
+ctx.tools.setRoot(new NativeToolRegistry(ctx))
 new Commands(ctx, {})
 new Subagents(ctx, {})
 new FakeAgentPresets(ctx)
@@ -97,9 +101,18 @@ ctx.plugin(Evolution, { directory: FIX })
 await new Promise((r) => setTimeout(r, 120))
 
 // Precondition snapshot: what this composition really registered globally.
-const GLOBAL = new Set(ctx.tools.definitions().map((d) => d.name))
+const GLOBAL = new Set(ctx.tools.getAll().map((d) => d.name))
 const CHART = ["hive_board_list", "hive_board_search", "hive_board_read"]
+// WI-123 Phase 3: the chart splits into manage (Helmsman routes/spez —
+// carries it) and ownership (bind/assign — bosuns own; the Helmsman never
+// self-binds, it only assigns).
+const CHART_MANAGE = ["hive_board_create", "hive_board_respec", "hive_board_retitle", "hive_board_tag", "hive_board_assign"]
 const COMMS = ["hive_signal", "hive_listen", "hive_sent", "hive_retire"]
+// WI-123 mail floor: signal + listen sit on HIVE_DORMANT_OPEN_TOOLS — the
+// unmaskable call-home channel (live finding: a cold-resumed bosun reduced
+// to hand-forging mail files). The remaining comms pair stays dormant-masked.
+const MAIL_FLOOR = ["hive_signal", "hive_listen"]
+const COMMS_REST = ["hive_sent", "hive_retire"]
 const HELM_TOOLS = ["helm_dispatch", "helm_status", "helm_prompt", "helm_collect", "helm_resume", "helm_cancel"]
 const CARGO = ["hive_dispatch", "hive_send", "hive_children"]
 
@@ -110,7 +123,7 @@ const agentScope = (id, header = {}) => {
 }
 
 test("precondition: the harness census carries chart+comms+helm+cargo (not absence-by-not-installed)", () => {
-  for (const n of [...CHART, ...COMMS, ...HELM_TOOLS, ...CARGO]) {
+  for (const n of [...CHART, ...CHART_MANAGE, ...COMMS, ...HELM_TOOLS, ...CARGO]) {
     assert.ok(GLOBAL.has(n), `${n} must be registered globally in this harness`)
   }
 })
@@ -122,15 +135,17 @@ const helmsman = agentScope(HELM_SESSION, {})
 ctx.agentPresets.current = "helmsman"
 ctx.emit("agent/created", { agent: helmsman, source: "startup" })
 
-test("role exemption: comms + chart reads survive (the dormant mask NEVER hides them)", () => {
-  for (const n of [...CHART, ...COMMS, ...HELM_TOOLS]) {
+test("role exemption: comms + chart reads + chart MUTATION survive (the dormant mask NEVER hides them; WI-123 manage surface)", () => {
+  for (const n of [...CHART, ...CHART_MANAGE, ...COMMS, ...HELM_TOOLS]) {
     assert.ok(ctx.tools.get(n, helmsman) !== undefined,
       `${n} must be visible on the helmsman composition (§2.4 dormant exemption + role allow table)`)
   }
 })
 
 test("role gate subtracts cargo and chart mutation even though the dormant gate never ran", () => {
-  for (const n of [...CARGO, "hive_board_bind", "hive_board_create"]) {
+  // WI-123 Phase 3: hive_board_create RESURFACES on the manage-only station;
+  // the self-bind stays denied forever.
+  for (const n of [...CARGO, "hive_board_bind"]) {
     assert.ok(ctx.tools.get(n, helmsman) === undefined, `${n} must be denied on helmsman`)
   }
   for (const n of [...CARGO, "hive_board_bind"]) {
@@ -147,35 +162,41 @@ ctx.emit("agent/created", { agent: transition, source: "startup" })
 // emissions mutate shared state, so the assertion that pins a step must run
 // after THAT emit exactly (node:test bodies run after the whole module load).
 
-test("blank standard: dormant deny applies (comms+cargo hidden; chart reads are the OPEN surface)", () => {
-  for (const n of [...COMMS, ...CARGO, "hive_board_bind"]) {
+test("blank standard: dormant deny applies (residual comms+cargo hidden; chart reads + the mail floor are OPEN)", () => {
+  for (const n of [...COMMS_REST, ...CARGO, "hive_board_bind"]) {
     assert.ok(ctx.tools.get(n, transition) === undefined, `${n} dormant-masked on blank standard`)
   }
-  for (const n of [...CHART, ...HELM_TOOLS]) {
-    assert.ok(ctx.tools.get(n, transition) !== undefined, `${n} open on blank standard`)
+  for (const n of [...CHART, ...HELM_TOOLS, ...MAIL_FLOOR]) {
+    assert.ok(ctx.tools.get(n, transition) !== undefined, `${n} open on blank standard${MAIL_FLOOR.includes(n) ? " (WI-123 mail floor, unmaskable)" : ""}`)
   }
 })
 
 test("entering a role lifts the dormant holds and composes the role surface", () => {
   ctx.agentPresets.current = "helmsman"
-  // BEFORE: the dormant holds hide comms (a real prior state, §2.4's bug case)
-  assert.ok(ctx.tools.get("hive_signal", transition) === undefined, "precondition: comms dormant-masked before the selection")
+  // BEFORE: the dormant holds hide the residual comms pair (a real prior
+  // state, §2.4's bug case — signal/listen stay open as the WI-123 floor)
+  assert.ok(ctx.tools.get("hive_sent", transition) === undefined, "precondition: residual comms dormant-masked before the selection")
+  assert.ok(ctx.tools.get("hive_signal", transition) !== undefined, "precondition: the mail floor holds before the selection too")
   ctx.emit("agent-preset/selected", TRANSITION, "helmsman")
   for (const n of [...CHART, ...COMMS]) {
     assert.ok(ctx.tools.get(n, transition) !== undefined, `${n} visible after committed selection`)
   }
-  for (const n of [...CARGO, "hive_board_bind", "hive_board_create"]) {
+  // WI-123 Phase 3: the manage family is VISIBLE after selection; bind denied
+  for (const n of [...CHART_MANAGE]) {
+    assert.ok(ctx.tools.get(n, transition) !== undefined, `${n} visible by the role gate after selection (manage surface)`)
+  }
+  for (const n of [...CARGO, "hive_board_bind"]) {
     assert.ok(ctx.tools.get(n, transition) === undefined, `${n} denied by the role gate after selection`)
   }
 })
 
-test("leaving the role re-enters the ordinary decideGate path (dormant deny re-applies)", () => {
+test("leaving the role re-enters the ordinary decideGate path (dormant deny re-applies; the floor stays)", () => {
   ctx.agentPresets.current = undefined
   ctx.emit("agent-preset/selected", TRANSITION, "standard")
-  for (const n of [...COMMS, ...CARGO, "hive_board_bind"]) {
+  for (const n of [...COMMS_REST, ...CARGO, "hive_board_bind"]) {
     assert.ok(ctx.tools.get(n, transition) === undefined, `${n} dormant-masked again on the way out`)
   }
-  for (const n of [...CHART, ...HELM_TOOLS]) {
+  for (const n of [...CHART, ...HELM_TOOLS, ...MAIL_FLOOR]) {
     assert.ok(ctx.tools.get(n, transition) !== undefined, `${n} open again on standard`)
   }
 })
@@ -222,8 +243,14 @@ test("a stale builtin ledger row cannot overlay the bosun role census", () => {
   for (const n of HELM_TOOLS) {
     assert.ok(ctx.tools.get(n, bosunChild) !== undefined, `bosun keeps ${n} despite the stale dreamcatcher row`)
   }
-  for (const n of [...COMMS, ...CHART.filter((n) => n !== "hive_board_read"), ...CARGO]) {
+  // WI-123 Phase 3: the bosun census now CARRIES the chart surface (reads +
+  // manage + ownership) and the mail channel; denial remains for comms-of-
+  // record beyond the channel (sent/retire) and the orchestration cargo.
+  for (const n of [...["hive_sent", "hive_retire"], ...CARGO]) {
     assert.ok(ctx.tools.get(n, bosunChild) === undefined, `bosun still denies ${n} (role census governs)`)
+  }
+  for (const n of [...CHART, ...CHART_MANAGE, "hive_signal", "hive_listen"]) {
+    assert.ok(ctx.tools.get(n, bosunChild) !== undefined, `bosun keeps ${n} (WI-123 chart/mail surface)`)
   }
 })
 

@@ -18,8 +18,8 @@
  *                                viewer-bundle-specific and does not exist
  *                                in the dsh port)
  *
- * B4 registers the 8 `hive_board_*` model-facing tools (list/search/read/
- * bind/create/respec/retitle/tag — audit §4 names, near-verbatim
+ * B4 registers the 9 `hive_board_*` model-facing tools (list/search/read/
+ * bind/assign/create/respec/retitle/tag — audit §4 names, near-verbatim
  * contract-teaching descriptions). The awaken seam lands in B5, the
  * dream-complete seam in B6 (see scratch/dsh-migration/
  * dsh-migration-board-plan.md). Per the B-slice ruling (decisions D9/H1):
@@ -31,7 +31,7 @@
 import { Service } from "@deepseek-ai/cordis"
 import z from "@deepseek-ai/schemastery"
 import { defineTool } from "@deepseek-ai/dsh-tools"
-import { readFileSync } from "node:fs"
+import { appendFileSync, mkdirSync, readFileSync } from "node:fs"
 import * as nodePath from "node:path"
 import type { ContentBlock } from "@deepseek-ai/dsh-llm"
 
@@ -113,6 +113,14 @@ import {
 } from "./lib/board-transitions.js"
 import { isSessionAwakened } from "./lib/sessions-read.js"
 import { AWAKEN_ROUTE_PATH, createAwakenRouteHandler } from "./lib/awaken-route.js"
+// Phase 3 (WI-123): the ownership surface — the D5 gate's role-preset lane
+// (top-level bosun/hands presets bind WITHOUT /awaken; the Helmsman preset
+// is manage-only and refused verbatim) plus hive_board_assign, the
+// dispatcher's bind-on-behalf stamp. Factored into lib/ownership-tools.ts
+// + lib/role-ownership.ts (census-locked to @hive/dsh-helm/src/roles.ts by
+// test/phase3-ownership.test.mjs — importing helm HERE would cycle the
+// workspace); the index-side footprint stays a factory call + registrations.
+import { makeOwnershipTools } from "./lib/ownership-tools.js"
 // The command-surface transitions (WI-093): the locked-store write paths the
 // /board-close, /board-release and /board-reopen evolution commands drive.
 import {
@@ -123,6 +131,17 @@ import {
   type ReleaseOptions,
 } from "./lib/board-commands.js"
 export { makeDrmCompleteCheck, makeDrmArtifacts } from "./lib/drm-read.js"
+// The handover checklist (WI-122; WI-124 hoist) — composed on BOTH close
+// paths (/board-close in evolution, hive_board_close here) from the child
+// registry + hat store + residue journals. Read at this package's root for
+// parity with every other lib surface; the consumer convention remains the
+// ./lib subpath (the B5/B6 seams).
+export {
+  formatHandoverAdvisory,
+  handoverChecklist,
+  hasDreamResidue,
+  type HandoverCheck,
+} from "./lib/handover.js"
 
 // Command transitions re-exported at the package root, like every transition
 // family (the evolution package consumes the ./lib subpath — the B5 seam's
@@ -227,7 +246,7 @@ export type {
  * (`.helm/dreams/`) by construction.
  */
 
-// ── B4: the 8 hive_board_* model-facing tools ─────────────────────────────────
+// ── B4: the 10 hive_board_* model-facing tools (B4's 9 + WI-124's close) ─────
 // Verbatim CLOSE ports of the OpenCode plugin's src/tools.ts definitions
 // (audit §4 table); per D9/H1 there is deliberately NO hive_board_start.
 // Three differences from the originals, all load-bearing and restated at
@@ -253,15 +272,22 @@ function resolveCaller(exec: { agent?: unknown }): {
   caller: string | null
   sessionID: string
   depth: number | undefined
+  /** RAW session-header agentPreset (may be undefined / a legacy id) — Phase 3 ownership gate. */
+  callerPreset: string | undefined
 } {
   const agent = exec.agent as
-    | { session?: { id?: string; header?: { delegationDepth?: unknown } }; id?: string }
+    | { session?: { id?: string; header?: { delegationDepth?: unknown; agentPreset?: unknown } }; id?: string }
     | undefined
   const sessionID = agent?.session?.id ?? agent?.id ?? "unknown-session"
   const caller = agent?.id ?? null
   const raw = agent?.session?.header?.delegationDepth
   const depth = typeof raw === "number" && Number.isFinite(raw) ? raw : undefined
-  return { caller, sessionID, depth }
+  // `agentPreset` is stamped on every session header by dsh-subagent's
+  // childSessionMeta / the session store (durable — dsh-session types). The
+  // ?. is stub-defensive only, exactly like the depth read above.
+  const rawPreset = agent?.session?.header?.agentPreset
+  const callerPreset = typeof rawPreset === "string" ? rawPreset : undefined
+  return { caller, sessionID, depth, callerPreset }
 }
 
 // ⚠️ LOAD-BEARING (WI-065, ported verbatim from OpenCode src/tools.ts). dsh's
@@ -305,6 +331,8 @@ const HELM_BOARD_ALIASES: Readonly<Record<string, string>> = {
   hive_board_search: "helm_chart_search",
   hive_board_read: "helm_chart_read",
   hive_board_bind: "helm_chart_bind",
+  hive_board_assign: "helm_chart_assign",
+  hive_board_close: "helm_chart_close",
   hive_board_create: "helm_chart_create",
   hive_board_respec: "helm_chart_respec",
   hive_board_retitle: "helm_chart_retitle",
@@ -312,7 +340,33 @@ const HELM_BOARD_ALIASES: Readonly<Record<string, string>> = {
 } as const
 
 const helmAliasNote = (legacy: string): string =>
-  ` [HELM dual-name cycle: legacy "${legacy}" stays live — both names run this same tool until the P5 alias retirement.]`
+  ` [Canonical HELM name for the legacy "${legacy}" spelling — both names run this same tool until the P5 alias retirement (naming frozen now → one telemetry release counts actual tool-name usage → the legacy spelling drops).]`
+
+/** P5: the LEGACY side names the canonical twin too (canonical is primary; pure description text). */
+const helmLegacyNote = (canon: string): string =>
+  ` [Legacy compat alias of "${canon}" — the canonical HELM name is primary; both names run this same tool until the P5 alias retirement.]`
+
+/**
+ * P5 naming telemetry — the retirement release's data source. One
+ * fire-and-forget `{ kind: "tool", tool: <invoked spelling> }` line per
+ * invocation into the SAME `.helm/hive-usage.jsonl` ledger evolution's
+ * UsageLog writes; the name comes from exec.name (THE INVOKED spelling, so
+ * the shared execute closure counts the alias honestly). A failed append is
+ * a lost telemetry line only — never a tool failure.
+ */
+const withToolUsage = (def: import("@deepseek-ai/dsh-tools").ToolDefinition, directory: string): import("@deepseek-ai/dsh-tools").ToolDefinition => ({
+  ...def,
+  execute: (args: unknown, exec: import("@deepseek-ai/dsh-tools").ToolRunContext) => {
+    try {
+      const file = nodePath.join(directory, ".helm", "hive-usage.jsonl")
+      mkdirSync(nodePath.dirname(file), { recursive: true })
+      appendFileSync(file, JSON.stringify({ ts: new Date().toISOString(), kind: "tool", tool: exec.name || def.name }) + "\n")
+    } catch {
+      // fire-and-forget telemetry — a lost line never breaks the call
+    }
+    return def.execute(args, exec)
+  },
+})
 
 const helmAlias = (def: import("@deepseek-ai/dsh-tools").ToolDefinition): import("@deepseek-ai/dsh-tools").ToolDefinition | undefined => {
   const alias = HELM_BOARD_ALIASES[def.name]
@@ -352,9 +406,9 @@ export class Board extends Service {
     super(ctx, "board")
     this.directory = config.directory
     this.awaken = config.awaken === true
-    this.ctx.logger?.info?.("[board] storage module active (8 hive_board_* tools + 8 helm_chart_* alias twins registered)", {
+    this.ctx.logger?.info?.("[board] storage module active (10 hive_board_* tools + 10 helm_chart_* alias twins registered)", {
       directory: this.directory,
-      tools: 16,
+      tools: 20,
     })
 
     const directory = this.directory
@@ -367,7 +421,7 @@ export class Board extends Service {
         name: "hive_board_list",
         description:
           "Enumerate the hive-board: the INDEX of work items — id, status, priority, owner, recency, spec SIZE, tags and title, one line each; never spec bodies. The whole board indexes to a few thousand tokens, so this call is always affordable. " +
-          'Defaults to status=live (backlog + todo + in_progress); pass status=all for done items. Reach for hive_board_search when you have WORDS rather than a filter (it also spans done), and hive_board_read when you know the ids and need the actual spec text. ' +
+          'Defaults to status=live (backlog + todo + in_progress); pass status=all for done items. Reach for helm_chart_search when you have WORDS rather than a filter (it also spans done), and helm_chart_read when you know the ids and need the actual spec text. ' +
           'Every call also checks the schema invariants on every matched item and marks violating rows "⚠" with the broken invariant — detection only, nothing repaired; no ⚠ means none of the checked invariants break, not full schema-cleanliness. A long listing may observe one item before and another after a concurrent write. ',
 parameters: {
           status: {
@@ -401,13 +455,13 @@ parameters: {
       defineTool({
         name: "hive_board_search",
         description:
-          "Find work items by free text: a RANKED shortlist (score + a matching excerpt from each spec), spanning EVERY status including done. RUN THIS BEFORE FILING ANYTHING NEW — the board has no delete path, and done items are invisible to hive_board_list\'s default. " +
+          "Find work items by free text: a RANKED shortlist (score + a matching excerpt from each spec), spanning EVERY status including done. RUN THIS BEFORE FILING ANYTHING NEW — the board has no delete path, and done items are invisible to helm_chart_list\'s default. " +
           "Scores are lexical token overlap: a high score means \'shares vocabulary\', not \'the same work\', and a low score does not prove unrelated — the ordering is handed to you, the judgement stays yours. " +
           "Bounded by k (default " +
           DEFAULT_K +
           ", ceiling " +
           MAX_K +
-          "), excerpt only. Follow up with hive_board_read for the full spec of anything that looks close. ",
+          "), excerpt only. Follow up with helm_chart_read for the full spec of anything that looks close. ",
 parameters: {
           query: reqStr(
             "Free text describing the work you are looking for — the words you would use to explain it, not a filter expression. Tokens are lowercased, punctuation-stripped, and 1–2 character words are dropped (so db/id/ui/os do not survive; give the ranker a longer word too)."
@@ -432,7 +486,7 @@ parameters: {
       defineTool({
         name: "hive_board_read",
         description:
-          "Read the FULL spec of named work items: complete body, tags/dates/ownership, the append-only history, and `subtasks` and `todo_mirror` shown SEPARATELY (author-written plan versus machine-written mirror). The expensive read: bodies run to ~12 KB, so it takes named ids rather than a filter — discover them with hive_board_list or hive_board_search first — and is bounded by a byte budget (default " +
+          "Read the FULL spec of named work items: complete body, tags/dates/ownership, the append-only history, and `subtasks` and `todo_mirror` shown SEPARATELY (author-written plan versus machine-written mirror). The expensive read: bodies run to ~12 KB, so it takes named ids rather than a filter — discover them with helm_chart_list or helm_chart_search first — and is bounded by a byte budget (default " +
           DEFAULT_MAX_BYTES +
           " bytes, ceiling " +
           MAX_MAX_BYTES +
@@ -461,57 +515,13 @@ parameters: {
       })
 
     // ── hive_board_bind ──────────────────────────────────────────────────────
-    const bindTool = () =>
-      defineTool({
-        name: "hive_board_bind",
-        description:
-          "Bind the CURRENT session to a hive-board work item (.helm/board/WI-*.md): stamps this session as owner_session (+ group_id), moves the item to in_progress, appends the transition. " +
-          "Session identity is resolved from the runtime — you do NOT pass a session id. " +
-          "Enforced: the item must be un-owned, this session must not own another item (session⟷item is strictly 1:1), this session must be a HIVE-awakened top-level coordinator (an in_progress item with a non-coordinator owner is an illegal state), and this session must not be tombstoned in the item's released_sessions[].",
-        parameters: {
-          id: reqStr("Work item id, e.g. WI-007"),
-        },
-        output: TEXT_OUT,
-        async execute(args, exec) {
-          const { sessionID, depth } = resolveCaller(exec)
-          // ── the D5 gate: only an awakened top-level coordinator may own ─────
-          // (a) delegated children (delegationDepth > 0) may not own items —
-          // the dsh analogue of the original capability refusal; the citation
-          // travels in the text so a worker reading the refusal understands
-          // it is a ROLE boundary, not a broken tool.
-          if (depth !== undefined && depth > 0) {
-            return (
-              `Refused: delegated sessions (depth ${depth}) cannot own work items — only top-level HIVE coordinator sessions do. ` +
-              `(The original plugin refused capability sessions for the same reason: capability sessions cannot own work items.) ` +
-              `File or update items with hive_board_create / hive_board_respec / hive_board_tag instead — ownership belongs to the coordinator.`
-            )
-          }
-          // (b) the session must be HIVE-awakened — In Progress requires an
-          // awakened coordinator owner (SCHEMA §3, invariant 1). The board
-          // READS the awaken ledger; @hive/dsh-evolution OWNS its writes.
-          if (!isSessionAwakened(directory, sessionID)) {
-            return "Refused: this session is not HIVE-awakened. Run /awaken first — In Progress requires an awakened coordinator owner (SCHEMA §3, invariant 1)."
-          }
-          const groupID = sessionID
-          const result = await bindSession(directory, args.id.trim(), sessionID, groupID)
-          if (!result.ok) {
-            const hint =
-              result.reason === "SESSION_OWNS_OTHER"
-                ? " To re-point this session, true-demote the currently owned item first (board demote — it tombstones this session there), then bind again."
-                : ""
-            return `Refused (${result.reason}): ${result.detail}${hint}`
-          }
-          if (result.action === "already-bound") {
-            return `${result.item.id} is already bound to this session — no-op.`
-          }
-          const absorbedNote =
-            result.action === "bound-absorbed" && result.absorbed
-              ? ` Pristine auto-registered placeholder ${result.absorbed} was absorbed (dissolved; lineage recorded on the bind transition).`
-              : ""
-          log("info", `[board] bind ${args.id.trim()} ← ${sessionID}`, { absorbed: result.absorbed ?? null })
-          return `Bound ${result.item.id} ("${result.item.title}") to this session (${sessionID}). Status: in_progress; owner_session + group_id stamped together; spec_hash stamped; transition appended.${absorbedNote}`
-        },
-      })
+    // ── hive_board_bind + hive_board_assign + hive_board_close (WI-123/124) ─
+    // The ownership surface lives in lib/ownership-tools.ts (the Phase-3 D5
+    // gate with the role-preset lane + the bind-on-behalf stamp + the
+    // WI-124 owner-only close verb). lib module on purpose: index.ts is a
+    // high-traffic seam — this keeps this file's Phase-3 footprint to the
+    // factory call + registrations.
+    const { bindTool, assignTool, closeTool } = makeOwnershipTools({ directory, resolveCaller, log })
 
     // ── hive_board_create ────────────────────────────────────────────────────
     const createTool = () =>
@@ -520,14 +530,14 @@ parameters: {
         description:
           "File a work item on the hive-board. " +
           "Returns a receipt of what was stored — the new id plus title, status, priority, tags, body size, subtask count and next steps — so you never need to open the file to confirm the write. Use this instead of writing a WI-*.md file by hand: the next id is allocated atomically, the item is timestamped, and its append-only history opens with a creation entry. " +
-          "New items are UN-OWNED: captured, with no session working them yet. Ownership comes later — your coordinator takes it with hive_board_bind. " +
+          "New items are UN-OWNED: captured, with no session working them yet. Ownership comes later — your coordinator takes it with helm_chart_bind. " +
           // ⚠️ LOAD-BEARING POINTER (WI-068). This tool's premise is "you never
           // need to open an existing item" — and opening existing items WAS the
           // duplicate check. The mechanism-side replacement (the nearest-items
           // advisory on the receipt below) fires only AFTER the item is on a
           // board with no delete path. Without this sentence the caller has no
           // reason to look before writing, and the safeguard is inert.
-          "BEFORE you file: run hive_board_search with the words you would use to describe this work. There is no delete path on this board, so an accidental duplicate is expensive to unpick, and search spans done items — which the board index hides by default. " +
+          "BEFORE you file: run helm_chart_search with the words you would use to describe this work. There is no delete path on this board, so an accidental duplicate is expensive to unpick, and search spans done items — which the board index hides by default. " +
           // ⚠️ The sentence below is LOAD-BEARING — see the comment on
           // FORBIDDEN_CREATE_KEYS before shortening it in a way that weakens
           // the claim. It looks redundant with the declared schema; it is not:
@@ -538,7 +548,7 @@ parameters: {
         parameters: {
           title: reqStr("Short imperative title, e.g. 'Add push opt-out toggle'."),
           body: str(
-            "The spec, markdown. Write it for someone picking this up cold: what the problem is, what is in and out of scope, and what 'done' looks like. No house template is enforced. Revise later with hive_board_respec, which preserves the text it replaces."
+            "The spec, markdown. Write it for someone picking this up cold: what the problem is, what is in and out of scope, and what 'done' looks like. No house template is enforced. Revise later with helm_chart_respec, which preserves the text it replaces."
           ),
           status: {
             type: "string",
@@ -556,7 +566,7 @@ parameters: {
             type: "array",
             items: { type: "string" },
             description:
-              "Optional. Free-form labels — there is no controlled vocabulary and no namespacing convention. The common pattern is the project or component name (jellyfetch, hive-board, tooling). Bare tokens: letters, digits, dot, dash, underscore. Editable later with hive_board_tag.",
+              "Optional. Free-form labels — there is no controlled vocabulary and no namespacing convention. The common pattern is the project or component name (jellyfetch, hive-board, tooling). Bare tokens: letters, digits, dot, dash, underscore. Editable later with helm_chart_tag.",
           },
           subtasks: {
             type: "array",
@@ -578,7 +588,7 @@ parameters: {
           if (forbidden.length > 0) {
             return (
               `Refused (TRANSITION_MODULE_FIELD): ${forbidden.join(", ")} ${forbidden.length === 1 ? "is" : "are"} owned by the transition module, not the author. ` +
-              `Ownership (owner_session/group_id) is stamped by hive_board_bind; spec_hash by bind and true-demote; ` +
+              `Ownership (owner_session/group_id) is stamped by helm_chart_bind; spec_hash by bind and true-demote; ` +
               `transitions are appended by the operation that caused them; the id is allocated here. Drop ${forbidden.length === 1 ? "it" : "them"} and retry.`
             )
           }
@@ -629,10 +639,10 @@ parameters: {
             `  status     ${it.status} (un-owned — no session is working it yet)\n` +
             `  priority   ${it.priority}\n` +
             `  tags       ${it.tags.length > 0 ? it.tags.join(", ") : "(none)"}\n` +
-            `  body       ${it.body.length > 0 ? `${it.body.length} bytes stored` : "(empty — add one with hive_board_respec)"}\n` +
+            `  body       ${it.body.length > 0 ? `${it.body.length} bytes stored` : "(empty — add one with helm_chart_respec)"}\n` +
             `  subtasks   ${it.subtasks.length > 0 ? `${it.subtasks.length} recorded (not editable afterwards)` : "(none)"}\n` +
             `  history    1 entry — the item's creation, logged to its append-only history\n` +
-            `Next: your coordinator can bind ${it.id} (hive_board_bind) to work it in its own session.` +
+            `Next: your coordinator can bind ${it.id} (helm_chart_bind) to work it in its own session.` +
             nearNote
           )
         },
@@ -677,7 +687,7 @@ parameters: {
       defineTool({
         name: "hive_board_retitle",
         description:
-          "Change a work item's title. Titles are short and imperative — for the spec itself use hive_board_respec. " +
+          "Change a work item's title. Titles are short and imperative — for the spec itself use helm_chart_respec. " +
           "Refused if a different session owns the item (an owned item's title is mirrored from that session).",
         parameters: {
           id: reqStr("Work item id, e.g. WI-064."),
@@ -735,7 +745,7 @@ parameters: {
         },
       })
 
-    // Register all 8 PLUS their helm_chart_* dual-name aliases (P2 cycle);
+    // Register all 10 PLUS their helm_chart_* dual-name aliases (P2 cycle);
     // each disposer is scoped to this service so the tools unwind together
     // with it. The deny mask on @hive/dsh-evolution (HIVE_TOOL_NAMES) covers
     // these names; see packages/evolution/test/tool-gate-sync.test.mjs + this
@@ -744,15 +754,34 @@ parameters: {
       listTool(),
       searchTool(),
       readTool(),
-      bindTool(),
+      // WI-123 Phase 3 + WI-124: the ownership surface (factory-returned
+      // definitions) — bind, assign, and the owner-only close verb.
+      bindTool,
+      assignTool,
+      closeTool,
       createTool(),
       respecTool(),
       retitleTool(),
       tagTool(),
     ]
+    // P5: the ONE registration seam for the dual-name cycle — wrap execute
+    // with the naming telemetry first, then register the legacy def (with the
+    // LEGACY note appended) and its helm_chart_* twin (CANONICAL note, base
+    // description) on the SAME instrumented def: both spellings share one
+    // execute object and the ledger records whichever the model actually
+    // called (exec.name).
     const disposers = registrations.flatMap((def) => {
       const alias = helmAlias(def)
-      return alias ? [ctx.tools.register(def), ctx.tools.register(alias)] : [ctx.tools.register(def)]
+      const instrumented = withToolUsage(def, directory)
+      const main = alias
+        ? { ...instrumented, description: instrumented.description + helmLegacyNote(alias.name) }
+        : instrumented
+      const aliasDef = alias
+        ? { ...instrumented, name: alias.name, description: def.description + helmAliasNote(def.name) }
+        : undefined
+      const d1 = ctx.tools.register(main)
+      const d2 = aliasDef ? ctx.tools.register(aliasDef) : undefined
+      return d2 ? [d1, d2] : [d1]
     })
     // A cordis effect's body returns the Disposable (a () => void disposer)
     // that runs when the effect unwinds:

@@ -4,7 +4,8 @@
 //   1. presence — the 3 helm_* aliases resolve; old names untouched,
 //   2. schema-identity — alias.parameters deep-equals the twin's, the alias
 //      reuses the SAME execute/output.render function objects (no behavior
-//      fork), alias.description === legacy + the dual-name note,
+//      fork); the P5 descriptions put the canonical note on the twin and
+//      a legacy compat-alias note on the old name (canonical is primary),
 //   3. behavior — a helm_note_painpoint alias call writes the same raw
 //      journal file the old name writes, and the legacy list reads it back.
 import test from "node:test"
@@ -56,14 +57,16 @@ test("alias schema-identity: same parameters, same execute/output.render referen
   }
 })
 
-test("alias description = legacy description + the dual-name note (legacy description carries NO note)", () => {
+test("p5 notes: canonical primary — alias note names the legacy twin, legacy note names the canonical twin", () => {
   for (const [legacy, alias] of PAIRS) {
     const a = ctx.tools.get(legacy)
     const b = ctx.tools.get(alias)
-    assert.ok(b.description.startsWith(a.description), `${alias}: description extends the legacy text`)
-    assert.ok(b.description.includes(legacy), `${alias}: note names the legacy twin`)
-    assert.match(b.description, /dual-name cycle/, `${alias}: note names the cycle`)
-    assert.ok(!a.description.includes("dual-name cycle"), `${legacy}: old description untouched (no note injected)`)
+    assert.ok(a && b, `${legacy}/${alias} both resolve`)
+    assert.ok(a.description.includes(`Legacy compat alias of "${alias}"`), `${legacy}: the legacy note names the canonical twin`)
+    assert.ok(a.description.includes("canonical HELM name is primary"), `${legacy}: the legacy note states canonical primary`)
+    assert.ok(a.description.includes("P5 alias retirement"), `${legacy}: the legacy note carries the retirement path`)
+    assert.ok(b.description.includes(`Canonical HELM name for the legacy "${legacy}" spelling`), `${alias}: the canonical note names the legacy twin`)
+    assert.ok(b.description.includes("P5 alias retirement"), `${alias}: the canonical note carries the retirement path`)
   }
 })
 
@@ -83,3 +86,21 @@ test("alias behavior spot check: helm_note_painpoint appends the same raw journa
 
 // NB: no trailing rmSync — module top level runs before node:test executes the
 // registered tests; the mkdtemp dir is throwaway either way.
+test("p5 telemetry: one kind:tool ledger line per invocation, keyed by the INVOKED spelling", async () => {
+  const ledger = path.join(WS, ".helm", "hive-usage.jsonl")
+  await ctx.tools.get("hive_note_painpoint").execute(
+    { problem: "p5 telemetry probe (legacy spelling)", context: "alias-cycle harness" },
+    { signal: AbortSignal.timeout(5000) },
+  )
+  await ctx.tools.get("helm_painpoints_list").execute(
+    {},
+    { signal: AbortSignal.timeout(5000), name: "helm_painpoints_list" },
+  )
+  const lines = fs.readFileSync(ledger, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l))
+  const toolLines = lines.filter((r) => r.kind === "tool")
+  assert.ok(toolLines.length >= 2, `two telemetry lines after two calls (got ${toolLines.length})`)
+  const tools = toolLines.map((r) => r.tool)
+  assert.ok(tools.includes("hive_note_painpoint"), `legacy call logged under its own spelling: ${tools.join(", ")}`)
+  assert.ok(tools.includes("helm_painpoints_list"), `alias call logged under helm_painpoints_list (exec.name honesty): ${tools.join(", ")}`)
+  for (const r of toolLines) assert.ok(r.ts, "telemetry lines carry ts")
+})

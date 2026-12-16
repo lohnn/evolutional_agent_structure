@@ -40,6 +40,8 @@ function resolveCaller(exec: { agent?: unknown }): { worker: string; sessionID: 
 }
 
 import type { ContentBlock } from "@deepseek-ai/dsh-llm"
+import fs from "node:fs"
+import path from "node:path"
 
 const TEXT_OUT = {
   schema: { type: "string" },
@@ -63,7 +65,34 @@ const HELM_PAINPOINT_ALIASES: Readonly<Record<string, string>> = {
 } as const
 
 const helmAliasNote = (legacy: string): string =>
-  ` [HELM dual-name cycle: legacy "${legacy}" stays live — both names run this same tool until the P5 alias retirement.]`
+  ` [Canonical HELM name for the legacy "${legacy}" spelling — both names run this same tool until the P5 alias retirement (naming frozen now → one telemetry release counts actual tool-name usage → the legacy spelling drops).]`
+
+/** P5: the LEGACY side names the canonical twin too (canonical is primary; pure description text). */
+const helmLegacyNote = (canon: string): string =>
+  ` [Legacy compat alias of "${canon}" — the canonical HELM name is primary; both names run this same tool until the P5 alias retirement.]`
+
+/**
+ * P5 naming telemetry — one fire-and-forget
+ * `{ kind: "tool", tool: <invoked spelling> }` line per invocation into the
+ * SAME `.helm/hive-usage.jsonl` ledger evolution's UsageLog writes (the
+ * painpoints service carries the workspace root). The tool name comes from
+ * exec.name — THE INVOKED spelling — so the one shared execute closure
+ * counts alias calls under the alias name. A failed append is a lost
+ * telemetry line only, never a tool failure.
+ */
+const withToolUsage = (def: import("@deepseek-ai/dsh-tools").ToolDefinition, directory: string): import("@deepseek-ai/dsh-tools").ToolDefinition => ({
+  ...def,
+  execute: (args: unknown, exec: import("@deepseek-ai/dsh-tools").ToolRunContext) => {
+    try {
+      const file = path.join(directory, ".helm", "hive-usage.jsonl")
+      fs.mkdirSync(path.dirname(file), { recursive: true })
+      fs.appendFileSync(file, JSON.stringify({ ts: new Date().toISOString(), kind: "tool", tool: exec.name || def.name }) + "\n")
+    } catch {
+      // fire-and-forget telemetry — a lost line never breaks the call
+    }
+    return def.execute(args, exec)
+  },
+})
 
 const helmAlias = (def: import("@deepseek-ai/dsh-tools").ToolDefinition): import("@deepseek-ai/dsh-tools").ToolDefinition | undefined => {
   const alias = HELM_PAINPOINT_ALIASES[def.name]
@@ -92,10 +121,20 @@ export class Painpoints extends Service {
       // canonical helm_* twin of every definition it receives, on the SAME
       // schema/execute (see HELM_PAINPOINT_ALIASES above) — the returned
       // disposer lifts both spellings together.
+      // P5: the ONE registration seam — naming telemetry, then the legacy
+      // def (LEGACY note) + the helm_* twin (CANONICAL note, base
+      // description) on the SAME instrumented def.
       const register = (def: import("@deepseek-ai/dsh-tools").ToolDefinition): (() => void) => {
-        const main = ctx.tools.register(def)
         const alias = helmAlias(def)
-        const aliasDisposer = alias ? ctx.tools.register(alias) : undefined
+        const instrumented = withToolUsage(def, this.directory)
+        const mainDef = alias
+          ? { ...instrumented, description: instrumented.description + helmLegacyNote(alias.name) }
+          : instrumented
+        const aliasDef = alias
+          ? { ...instrumented, name: alias.name, description: def.description + helmAliasNote(def.name) }
+          : undefined
+        const main = ctx.tools.register(mainDef)
+        const aliasDisposer = aliasDef ? ctx.tools.register(aliasDef) : undefined
         return () => { main(); aliasDisposer?.() }
       }
       const d1 = register(defineTool({
@@ -104,7 +143,7 @@ export class Painpoints extends Service {
           "Jot down a HARNESS or WORKFLOW pain point the moment you hit it — a friction in the tools, environment, or process (NOT a bug in the code you're building). " +
           "Capture the problem and the context needed to understand it later: what you were doing, what was slow or painful, what information you needed and couldn't easily get, and where (file paths, commands, cycle counts, retries). " +
           "CRITICAL DISCIPLINE — capture the PROBLEM ONLY. Do NOT propose, hint at, or record a solution: there is no solution field on purpose. Fixes come later, with fresh eyes; a premature fix jotted mid-frustration usually anchors on the wrong cause. " +
-          "This is a stricter sibling of hive_dream_residue, kept in a separate log. Use hive_dream_residue for general cross-session learnings; use THIS only for concrete harness/workflow friction worth fixing. " +
+          "This is a stricter sibling of helm_dream_residue, kept in a separate log. Use helm_dream_residue for general cross-session learnings; use THIS only for concrete harness/workflow friction worth fixing. " +
           "The tool resolves your identity automatically; you do NOT pass your own name.",
         parameters: {
           problem: {
@@ -120,14 +159,14 @@ export class Painpoints extends Service {
         execute: async (args, exec) => {
           const { worker, sessionID } = resolveCaller(exec)
           this.append(worker, sessionID, args.problem, args.context)
-          return `Pain point captured (problem-only, no fix — as intended). Logged for \`${worker}\` in this session's pain-point log. Review anytime with hive_painpoints_list.`
+          return `Pain point captured (problem-only, no fix — as intended). Logged for \`${worker}\` in this session's pain-point log. Review anytime with helm_painpoints_list.`
         },
       }))
 
       const d2 = register(defineTool({
         name: "hive_painpoints_list",
         description:
-          "List all currently-open HARNESS/WORKFLOW pain points across sessions (captured via hive_note_painpoint). " +
+          "List all currently-open HARNESS/WORKFLOW pain points across sessions (captured via helm_note_painpoint). " +
           "Read-only review: reads the raw pain-point logs and returns each open problem with its context, so the user — or a fresh-eyes pass looking to propose fixes — can review them anytime. " +
           "These are deliberately problems-only (no solutions attached). Use this before a workflow-improvement pass, or when the user asks 'what's been annoying us lately'.",
         parameters: {},
@@ -139,9 +178,9 @@ export class Painpoints extends Service {
         name: "hive_painpoints_harvest",
         description:
           "Harvest all open HARNESS/WORKFLOW pain points for the dreamtime consolidation workflow, then archive them so the next session starts clean. " +
-          "Analogous to hive_dream_harvest but SEPARATE: pain points are harness-fix CANDIDATES, not dream feedstock — do NOT compress them into insights/warnings/songlines/shadows. Surface them to the user (or a fresh-eyes pass) as concrete workflow problems to fix. " +
+          "Analogous to helm_dream_harvest but SEPARATE: pain points are harness-fix CANDIDATES, not dream feedstock — do NOT compress them into insights/warnings/songlines/shadows. Surface them to the user (or a fresh-eyes pass) as concrete workflow problems to fix. " +
           "By default the logs are atomically archived after reading (peek=true reads without clearing). " +
-          "Call this during the dreamtime harvest step, alongside hive_dream_harvest. If you only want to review without clearing, use hive_painpoints_list instead.",
+          "Call this during the dreamtime harvest step, alongside helm_dream_harvest. If you only want to review without clearing, use helm_painpoints_list instead.",
         parameters: {
           peek: {
             type: "boolean",

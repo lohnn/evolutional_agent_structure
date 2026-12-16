@@ -272,7 +272,7 @@ test("list refusal still tells a violation-hunter how to hunt (illegal states DO
   assert.ok(r.error.includes("WI-065"))
   assert.ok(r.error.includes("LEGAL, never what is STORED"))
   assert.ok(r.error.includes("⚠"))
-  assert.ok(r.error.includes("hive_board_list"))
+  assert.ok(r.error.includes("helm_chart_list")) // P5 canonical spelling
 })
 
 test("list refusal no longer routes anyone at the pre-WI-071 manual workaround", () => {
@@ -469,7 +469,7 @@ test("search: a missing or blank query is refused with the alternative named", (
   for (const q of [undefined, "", "   ", 42]) {
     const r = searchBoard(board(), q)
     assert.ok(!r.ok)
-    assert.ok(r.error.includes("hive_board_list"))
+    assert.ok(r.error.includes("helm_chart_list")) // P5 canonical spelling
   }
 })
 
@@ -574,7 +574,7 @@ test("read: no ids at all is refused with the discovery tools named", () => {
   for (const ids of [undefined, [], "", "  ,  "]) {
     const r = readItems(board(), ids)
     assert.ok(!r.ok)
-    assert.ok(r.error.includes("hive_board_search"))
+    assert.ok(r.error.includes("helm_chart_search")) // P5 canonical spelling
   }
 })
 
@@ -660,7 +660,8 @@ test("nearest: the rendering is advisory in its wording, not a warning", () => {
   const text = formatNearest(nearestItems(board(), "board read tool is missing", 3))
   assert.ok(text.includes("NOT a duplicate verdict"))
   assert.ok(!text.includes("⚠"))
-  assert.ok(text.includes("hive_board_read"))
+  // P5 naming: the hint names the CANONICAL helm_chart_* spelling.
+  assert.ok(text.includes("helm_chart_read"))
 })
 
 test("scoring is deterministic and bounded", () => {

@@ -341,7 +341,7 @@ export function createAwakenRouteHandler(deps: AwakenDeps) {
       if (!item) {
         respond(res, 404, {
           ok: false,
-          error: `no such work item on this board — resolve the id first (hive_board_list / GET /api/hive-board/index). Nothing was created.`,
+          error: `no such work item on this board — resolve the id first (helm_chart_list / GET /api/hive-board/index). Nothing was created.`,
           missing: [itemId],
           generated,
         })

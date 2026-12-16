@@ -25,9 +25,9 @@ implementation checklist. Each decision names its test story.
 | `assets/doctrine.md` standing section (order 55) | 10.5 KB | ~2.6K |
 | **Total awakened standing surface** | | **~13–15K/turn** |
 
-The dormant gate keeps the 7 board discovery/authoring tools open
-(`HIVE_DORMANT_OPEN_TOOLS`), so dormancy is not free either — but the delta
-at flip is ~20 tools + doctrine.
+The dormant gate keeps the 7 board discovery/authoring tools plus the
+signal/listen mail floor open (`HIVE_DORMANT_OPEN_TOOLS`), so dormancy is
+not free either — but the delta at flip is ~20 tools + doctrine.
 
 ### Recurring bleed: dream recall before every delegation
 
@@ -306,6 +306,15 @@ sessions that turn out to be Q&A.
 - Investigate (one spike, no commitment): whether volatile sections
   (roster, order 50) placed before static ones (doctrine, 55) hurt provider
   prompt-cache prefix hits; if so, reorder.
+- **P5 naming telemetry (landed 2026-12-06, WI-123 Phase 5)**: the same
+  ledger also carries ONE `{ ts, kind: "tool", tool: <invoked spelling> }`
+  line per model-invocation of every census-wired tool (all five hive-*
+  packages; the name comes from `exec.name`, so the dual-name compat cycle's
+  two spellings are counted separately). This is move 2 of the tool-name
+  retirement path (BOSON-VISIBILITY-AND-NAMING-PLAN.md §4): after one quiet
+  telemetry release, the ledger tells which of `hive_*` / `helm_*` the
+  models actually call, and the retirement commit drops the legacy spelling
+  where it sits below noise. Fire-and-forget like every other ledger line.
 
 ---
 

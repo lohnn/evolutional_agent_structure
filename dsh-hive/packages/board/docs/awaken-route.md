@@ -87,6 +87,6 @@ Guards (all decided 2026-10, user-ratified):
   the profile patch (restores default-off; hot-reload or bounce applies it).
   The coil of code ships inert on main — nothing registers by default.
 - State: auto-registered session-first work items from probe awakens are
-  tombstoned/re-titled with `hive_board_respec`/`hive_board_retitle`;
+  tombstoned/re-titled with `helm_chart_respec`/`helm_chart_retitle`;
   probing sessions can be removed like any session (workspace archive or
   host-side disposal).

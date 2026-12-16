@@ -118,6 +118,31 @@ for (const n of ["board-close", "board-release", "board-reopen"]) {
   check("close.retracted", ctx.tools.get("hive_board_close", agent) === undefined, "consumed → retracted after success")
 }
 
+// ── the handover advisory (advisory-with-log): close appends the artifact-
+//    composed checklist and NEVER blocks the transition ───────────────────────
+{
+  const { writeHat, readHat, registerChild, donHat } = await import("@hive/dsh-evolution")
+  awaken("ses_cmd_handover")
+  const agent = makeAgent("ses_cmd_handover")
+  const made = await createIdea(synth, { title: "handover advisory item" })
+  const wiId = made.item.id
+  // A child bound to the item, wearing a hat that drifted past its ingest.
+  writeHat(synth, "advis", { expectedRevision: 0, title: "advis", body: "v1", writer: "seed" })
+  registerChild(synth, { childId: "session-kid-A", parentSessionId: "ses_cmd_handover", wi: wiId, shape: "resident" })
+  donHat(synth, { childId: "session-kid-A", hat: "advis", revAtDon: 1, via: "dispatch", mail: "mail-kid-A" })
+  const fresh = readHat(synth, "advis")
+  writeHat(synth, "advis", { expectedRevision: fresh.revision, body: "v1 + a newer delta", writer: "mail-kid-B" })
+  const out = await command("board-close", agent, `${wiId} close despite open drift`)
+  check("adv.summons", out.kind === "success", "/board-close summons as usual")
+  const scoped = ctx.tools.get("hive_board_close", agent)
+  const verdict = String(await scoped.execute({ id: wiId }, { agent, signal: AbortSignal.timeout(4000) }))
+  check("adv.appended", verdict.includes(`Handover advisory for ${wiId}`) && verdict.includes("hat advis moved to rev 2"), `the checklist names the drifted hat + revisions: ${verdict.slice(-260).replace(/\n/g, " | ")}`)
+  check("adv.remediation", verdict.includes("re-read") && verdict.includes("rev 1"), "the drift line carries the re-read + ingested-revision remediation")
+  check("adv.nonblocking", verdict.includes("✓ closed") && verdict.includes("advisory only"), "the transition proceeded — advisory only")
+  const after = readItem(synth, wiId)
+  check("adv.store-done", after.status === "done" && after.done_without_dream === true, "store state is unaffected by the advisory")
+}
+
 // ── WI-074 semantics: armed refusals survive; no-op and terminal consume ─────
 {
   awaken("ses_cmd_b")
@@ -265,7 +290,10 @@ for (const n of ["board-close", "board-release", "board-reopen"]) {
   // NOT_DONE on a queued item: the no-op consume.
   const queued = await createIdea(synth, { title: "queued never done" })
   const nVerdict = await oTool.execute({ id: queued.item.id }, { agent: adopter, signal: AbortSignal.timeout(4000) })
-  check("reopen.not-done", String(nVerdict).includes("never closed") && /hive_board_bind|bind it/.test(String(nVerdict)), "NOT_DONE consumes, routing to bind")
+  // P5 accepted BOTH spellings in the routing hint (the canonical
+  // helm_chart_bind landed in the wording during the naming wave; the pin
+  // stays behavior-first: it must name the bind tool or say bind it).
+  check("reopen.not-done", String(nVerdict).includes("never closed") && /hive_board_bind|helm_chart_bind|bind it/.test(String(nVerdict)), "NOT_DONE consumes, routing to bind")
   check("reopen.not-done-consumed", ctx.tools.get("hive_board_reopen", adopter) === undefined, "NOT_DONE consumed → retracted")
 
   // Wrong-owner TERMINAL-adjacent: another session's done item → ARMED (naming

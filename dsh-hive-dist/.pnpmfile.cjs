@@ -40,18 +40,18 @@ const PKG_PATHS = {
 const TARBALL_FILE = (name) => `file:${require("node:path").join(__dirname, name)}`
 
 const TARBALLS = {
-  "@hive/dsh-agents": TARBALL_FILE("hive-dsh-agents-0.0.10.tgz"),
-  "@hive/dsh-board": TARBALL_FILE("hive-dsh-board-0.1.17.tgz"),
-  "@hive/dsh-dream-archive": TARBALL_FILE("hive-dsh-dream-archive-0.0.5.tgz"),
-  "@hive/dsh-evolution": TARBALL_FILE("hive-dsh-evolution-0.0.13.tgz"),
-  "@hive/dsh-helm": TARBALL_FILE("hive-dsh-helm-0.0.6.tgz"),
-  "@hive/dsh-hivemind": TARBALL_FILE("hive-dsh-hivemind-0.0.6.tgz"),
-  "@hive/dsh-painpoints": TARBALL_FILE("hive-dsh-painpoints-0.0.6.tgz"),
-  "@hive/dsh-tools": TARBALL_FILE("hive-dsh-tools-0.0.7.tgz"),
-  "dsh-berget-refresh": TARBALL_FILE("dsh-berget-refresh-0.1.5.tgz"),
-  "dsh-berget-usage": TARBALL_FILE("dsh-berget-usage-0.2.2.tgz"),
-  "dsh-provider-usage": TARBALL_FILE("dsh-provider-usage-0.1.3.tgz"),
-  "dsh-web-search-searxng": TARBALL_FILE("dsh-web-search-searxng-0.5.5.tgz"),
+  "@hive/dsh-agents": TARBALL_FILE("hive-dsh-agents-0.0.12.tgz"),
+  "@hive/dsh-board": TARBALL_FILE("hive-dsh-board-0.1.20.tgz"),
+  "@hive/dsh-dream-archive": TARBALL_FILE("hive-dsh-dream-archive-0.0.7.tgz"),
+  "@hive/dsh-evolution": TARBALL_FILE("hive-dsh-evolution-0.0.19.tgz"),
+  "@hive/dsh-helm": TARBALL_FILE("hive-dsh-helm-0.0.10.tgz"),
+  "@hive/dsh-hivemind": TARBALL_FILE("hive-dsh-hivemind-0.0.8.tgz"),
+  "@hive/dsh-painpoints": TARBALL_FILE("hive-dsh-painpoints-0.0.8.tgz"),
+  "@hive/dsh-tools": TARBALL_FILE("hive-dsh-tools-0.0.10.tgz"),
+  "dsh-berget-refresh": TARBALL_FILE("dsh-berget-refresh-0.1.7.tgz"),
+  "dsh-berget-usage": TARBALL_FILE("dsh-berget-usage-0.2.4.tgz"),
+  "dsh-provider-usage": TARBALL_FILE("dsh-provider-usage-0.1.5.tgz"),
+  "dsh-web-search-searxng": TARBALL_FILE("dsh-web-search-searxng-0.5.7.tgz"),
 }
 
 // git+https://…/repo.git#ref&path:…  or  github:owner/repo#ref&path:…
@@ -71,7 +71,7 @@ const GIT_FALLBACK = {
 const HAS_TARBALLS = (() => {
   try {
     // eslint-disable-next-line no-undef -- this file is CommonJS
-    return require("node:fs").existsSync(`${__dirname}/hive-dsh-dream-archive-0.0.5.tgz`)
+    return require("node:fs").existsSync(`${__dirname}/hive-dsh-dream-archive-0.0.7.tgz`)
   } catch {
     return false
   }

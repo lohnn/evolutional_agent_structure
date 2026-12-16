@@ -62,6 +62,12 @@ export type ModelRouteSource =
   | "preset-pin"
   | "tier-env"
   | "tier-route"
+  // WI-124 (peer spawn): the host's agent-default selection, passed
+  // EXPLICITLY as agentOptions when no other layer contributes. Plain
+  // `inherit` (omitting agentOptions) minted an unrouted session whose first
+  // turn failed (live: peer/wi122-closeout) — the peer-spawn site now falls
+  // back to this and labels it honestly.
+  | "agent-default"
 
 export interface ResolvedModelRoute {
   provider?: string

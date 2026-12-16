@@ -33,6 +33,14 @@ import {
   type ResidueKind,
 } from "@hive/dsh-dream-archive"
 import { markItemDoneFromDream } from "@hive/dsh-board/lib/board-transitions"
+// WI-124 — the handover checklist rides the dream close too: the WI-122
+// "dream path closes items without the advisory" gap. The blocker was import
+// direction (this package could not depend on evolution); the checker now
+// lives in the board package (the WI-124 hoist), which this package already
+// consumes through the ./lib subpath — B6's sanctioned seam. Same composer,
+// same text: all three close paths (/board-close, hive_board_close,
+// hive_dream_complete) print ONE advisory shape.
+import { formatHandoverAdvisory, handoverChecklist } from "@hive/dsh-board/lib/handover"
 
 declare module "@deepseek-ai/cordis" {
   interface Context {
@@ -90,7 +98,34 @@ const HELM_DREAM_ALIASES: Readonly<Record<string, string>> = {
 } as const
 
 const helmAliasNote = (legacy: string): string =>
-  ` [HELM dual-name cycle: legacy "${legacy}" stays live — both names run this same tool until the P5 alias retirement.]`
+  ` [Canonical HELM name for the legacy "${legacy}" spelling — both names run this same tool until the P5 alias retirement (naming frozen now → one telemetry release counts actual tool-name usage → the legacy spelling drops).]`
+
+/** P5: the LEGACY side names the canonical twin too (canonical is primary; pure description text). */
+const helmLegacyNote = (canon: string): string =>
+  ` [Legacy compat alias of "${canon}" — the canonical HELM name is primary; both names run this same tool until the P5 alias retirement.]`
+
+/**
+ * P5 naming telemetry — one fire-and-forget
+ * `{ kind: "tool", tool: <invoked spelling> }` line per invocation into the
+ * SAME `.helm/hive-usage.jsonl` ledger evolution's UsageLog writes (the
+ * dream archive service carries the workspace root). The tool name comes
+ * from exec.name — THE INVOKED spelling — so the one shared execute closure
+ * counts alias calls under the alias name. A failed append is a lost
+ * telemetry line only, never a tool failure.
+ */
+const withToolUsage = (def: import("@deepseek-ai/dsh-tools").ToolDefinition, directory: string): import("@deepseek-ai/dsh-tools").ToolDefinition => ({
+  ...def,
+  execute: (args: unknown, exec: import("@deepseek-ai/dsh-tools").ToolRunContext) => {
+    try {
+      const file = path.join(directory, ".helm", "hive-usage.jsonl")
+      fs.mkdirSync(path.dirname(file), { recursive: true })
+      fs.appendFileSync(file, JSON.stringify({ ts: new Date().toISOString(), kind: "tool", tool: exec.name || def.name }) + "\n")
+    } catch {
+      // fire-and-forget telemetry — a lost line never breaks the call
+    }
+    return def.execute(args, exec)
+  },
+})
 
 const helmAlias = (def: import("@deepseek-ai/dsh-tools").ToolDefinition): import("@deepseek-ai/dsh-tools").ToolDefinition | undefined => {
   const alias = HELM_DREAM_ALIASES[def.name]
@@ -141,7 +176,7 @@ export function apply(ctx: DreamToolsCtx) {
         "Read all accumulated capability dream journals and return their contents as feedstock for dreamtime consolidation. " +
         "Use this at the start of a dreamtime workflow to collect what capabilities have learned. " +
         "By default, journals are atomically archived after reading so the next session starts clean (peek=true skips archiving). " +
-        "Only the dreamtime workflow should call this — individual capabilities should use hive_dream_residue instead.",
+        "Only the dreamtime workflow should call this — individual capabilities should use helm_dream_residue instead.",
       parameters: {
         peek: bool("If true, read journals without archiving them (non-destructive peek). Default false — harvest and archive."),
       },
@@ -270,12 +305,12 @@ export function apply(ctx: DreamToolsCtx) {
         "Use it to surface relevant learnings before delegating, or as feedstock for dreamcatcher Recall; server-side filters reduce context load, relevance judgment stays with the caller. " +
         "All filters are optional — omitting all returns the full archive. " +
         "domain_tags only exists on insights and songlines: gathering everything on a topic takes TWO queries (tagged, then types='warning,shadow' untagged — an empty tag-filtered warning/shadow result means 'tags don't apply', not 'nothing relevant exists'). " +
-        "EXACT FETCH: pass ids='I-012,W-007' to retrieve specific artifacts in full — the companion to hive_dream_rank's shortlist. When ids is set, all other filters are ignored and full content is always returned.",
+        "EXACT FETCH: pass ids='I-012,W-007' to retrieve specific artifacts in full — the companion to helm_dream_rank's shortlist. When ids is set, all other filters are ignored and full content is always returned.",
       parameters: {
         types: str("Comma-separated artifact types to include: insight,warning,songline,shadow. Default: all."),
         domain_tags: str("Comma-separated tags, ANY-match. ONLY applies to insights and songlines — warnings and shadows have no tags and are excluded entirely when this filter is set. Omit it (and filter by types/content instead) to reach warnings/shadows. E.g. 'plugin-design,file-io'"),
         min_confidence: num("Minimum confidence or transfer_rating to include (0.0–1.0). Shadows have no confidence and are always included when their type is requested."),
-        ids: str("Comma or space-separated artifact IDs for exact fetch (e.g. 'I-012,W-007,SNG-003'). Always returns full content; other filters are ignored. Use after hive_dream_rank to pull the shortlisted artifacts you judged promising."),
+        ids: str("Comma or space-separated artifact IDs for exact fetch (e.g. 'I-012,W-007,SNG-003'). Always returns full content; other filters are ignored. Use after helm_dream_rank to pull the shortlisted artifacts you judged promising."),
       },
       output: TEXT_OUT,
       async execute(args, exec) {
@@ -323,8 +358,8 @@ export function apply(ctx: DreamToolsCtx) {
               `domain_tags only exists on insights and songlines — warnings and shadows carry no tags, so this filter combination can ONLY return empty. ` +
               `An empty result here would mean "tags don't apply", NOT "no relevant artifacts exist".\n\n` +
               `To cover this topic, run two queries:\n` +
-              `  1. hive_dream_query(types: "insight,songline", domain_tags: "${args.domain_tags}")  — tagged retrieval\n` +
-              `  2. hive_dream_query(types: "${requestedTagless.join(",")}", min_confidence: <floor>)  — drop domain_tags; judge relevance from content`
+              `  1. helm_dream_query(types: "insight,songline", domain_tags: "${args.domain_tags}")  — tagged retrieval\n` +
+              `  2. helm_dream_query(types: "${requestedTagless.join(",")}", min_confidence: <floor>)  — drop domain_tags; judge relevance from content`
             )
           }
         }
@@ -350,7 +385,7 @@ export function apply(ctx: DreamToolsCtx) {
           if (taglessExcluded) {
             taglessNote =
               `\n\nNote: domain_tags excludes warnings and shadows (they carry no tags). ` +
-              `If failure-patterns on this topic matter, run a follow-up: hive_dream_query(types: "warning,shadow", min_confidence: <floor>) without domain_tags.`
+              `If failure-patterns on this topic matter, run a follow-up: helm_dream_query(types: "warning,shadow", min_confidence: <floor>) without domain_tags.`
           }
         }
 
@@ -381,7 +416,7 @@ export function apply(ctx: DreamToolsCtx) {
       name: "hive_dream_rank",
       description:
         "Rank dream artifacts against a free-text query and return a top-k shortlist (id, type, score, ~200-char excerpt, lifecycle flags like [stale]/[superseded_by:X]). " +
-        "The scale-safe entry point for Recall: rank, judge the shortlist semantically, then pull full content for promising entries with hive_dream_query(ids: ...). " +
+        "The scale-safe entry point for Recall: rank, judge the shortlist semantically, then pull full content for promising entries with helm_dream_query(ids: ...). " +
         "Guarantees: shadows and warnings get reserved slots (shadow-first bias survives top-k), and warnings/shadows whose trigger_conditions literally overlap the query are always included (flag: trigger-match). " +
         "Scores are lexical, not semantic truth — a high score means shares vocabulary; relevance judgment stays with you.",
       parameters: {
@@ -395,8 +430,8 @@ export function apply(ctx: DreamToolsCtx) {
         const query = args.query?.trim() ?? ""
         if (query === "") {
           return (
-            "Invalid query: empty. hive_dream_rank needs a free-text topic/task description to rank against. " +
-            "For an unranked overview of the archive, use hive_dream_list instead."
+            "Invalid query: empty. helm_dream_rank needs a free-text topic/task description to rank against. " +
+            "For an unranked overview of the archive, use helm_dream_list instead."
           )
         }
 
@@ -424,7 +459,7 @@ export function apply(ctx: DreamToolsCtx) {
           lines.push(`  ${r.excerpt}`)
         }
         lines.push("")
-        lines.push(`Pull full content for promising entries: hive_dream_query(ids: "I-NNN,W-NNN,...")`)
+        lines.push(`Pull full content for promising entries: helm_dream_query(ids: "I-NNN,W-NNN,...")`)
         return lines.join("\n")
       },
     }),
@@ -436,7 +471,7 @@ export function apply(ctx: DreamToolsCtx) {
         "Open a new dream session. Assigns the next sequential DRM-NNN id (scanning both active/ and history/ to avoid collisions), " +
         "enforces the single-active invariant (refuses if a dream is already active — name it in the error), " +
         "and writes dreams/active/DRM-NNN.yaml with status DREAMING. " +
-        "Use this at the start of the dreamtime workflow, after hive_dream_harvest. " +
+        "Use this at the start of the dreamtime workflow, after helm_dream_harvest. " +
         "Returns the assigned DRM id.",
       parameters: {
         intention: reqStr("Free-text description of what this dream intends to consolidate"),
@@ -463,7 +498,7 @@ export function apply(ctx: DreamToolsCtx) {
         if (active.length > 0) {
           const existing = active[0]!.replace(".yaml", "")
           log("warn", "[dream_begin] refused — active dream already exists", { existing })
-          return `Cannot begin a new dream: ${existing} is already active. Complete it first with hive_dream_complete, or check dreams/active/ manually.`
+          return `Cannot begin a new dream: ${existing} is already active. Complete it first with helm_dream_complete, or check dreams/active/ manually.`
         }
 
         // WI-085 — begin-time session identity (SHADOW-027 fix): the dream
@@ -509,7 +544,7 @@ export function apply(ctx: DreamToolsCtx) {
         const lifecycleNote = args.pre_compaction === true
           ? "\nMarked pre_compaction: completing this dream will NOT close any board work item — work continues afterwards."
           : ""
-        return `Dream ${dreamId} opened (status: DREAMING). File: ${filePath}${lifecycleNote}\nProceed with compression and call hive_dream_artifact_create for each artifact, then hive_dream_complete when done.`
+        return `Dream ${dreamId} opened (status: DREAMING). File: ${filePath}${lifecycleNote}\nProceed with compression and call helm_dream_artifact_create for each artifact, then helm_dream_complete when done.`
       },
     }),
 
@@ -589,6 +624,21 @@ export function apply(ctx: DreamToolsCtx) {
               lines.push(
                 `  Board: ${promo.item.id} → done (${promo.action === "redefined" ? "re-stamped from " : ""}${dreamId}, ${promo.item.artifacts.length} artifact(s) mirrored).`
               )
+              // WI-122/WI-124 — the handover advisory on the dream-path close
+              // (advisory-with-log, never a gate): composed by the same
+              // checker the /board-close verdict and the board's close tool
+              // append. Best-effort inside the same try: a checklist read
+              // failure is a lost paragraph, never a failed dream.
+              try {
+                lines.push(
+                  `  ${formatHandoverAdvisory(handoverChecklist(boardDirectory, promo.item.id))}`
+                    .split("\n")
+                    .map((l, i) => (i === 0 ? l : `  ${l}`))
+                    .join("\n"),
+                )
+              } catch {
+                // the advisory is a courtesy surface; the transition is already recorded
+              }
               log("info", `[dream_complete] board ${promo.action}`, { itemID: promo.item.id, dreamId, caller })
             } else if (promo.ok && promo.action === "skipped-pre-compaction") {
               lines.push(
@@ -635,9 +685,9 @@ export function apply(ctx: DreamToolsCtx) {
       name: "hive_dream_list",
       description:
         "Return a lightweight index of dream artifacts — ID, type, source dream, and a ~80-char content excerpt. " +
-        "Cheaper than hive_dream_query (no full parse); use for ID validation, audit pre-pass, or a quick 'what exists' overview. " +
+        "Cheaper than helm_dream_query (no full parse); use for ID validation, audit pre-pass, or a quick 'what exists' overview. " +
         "Optional filters: type (one artifact type) and/or source_dream (e.g. 'DRM-014'). " +
-        "Distinct from hive_dream_query which returns full content and supports confidence/tag filtering.",
+        "Distinct from helm_dream_query which returns full content and supports confidence/tag filtering.",
       parameters: {
         type: { type: "string", enum: ["insight", "warning", "songline", "shadow"], description: "Filter to a single artifact type. Omit for all types." },
         source_dream: str("Filter to artifacts from a specific dream (e.g. 'DRM-014')."),
@@ -667,7 +717,7 @@ export function apply(ctx: DreamToolsCtx) {
         "Appends superseded_by and optionally supersede_reason to the artifact file, preserving all existing content byte-for-byte. " +
         "Validates both IDs exist on disk before writing. " +
         "Called by dreamtime after a dreamcatcher audit flags a supersession candidate — dreamcatcher itself is read-only. " +
-        "Use hive_dream_mark_stale instead if there is no direct replacement artifact.",
+        "Use helm_dream_mark_stale instead if there is no direct replacement artifact.",
       parameters: {
         id: reqStr("The artifact being superseded (e.g. 'I-034')"),
         superseded_by: reqStr("The replacement artifact ID (e.g. 'I-047')"),
@@ -712,7 +762,7 @@ export function apply(ctx: DreamToolsCtx) {
         "Appends stale: true and optionally stale_reason to the artifact file, preserving all existing content byte-for-byte. " +
         "Validates the artifact ID exists on disk before writing. " +
         "Called by dreamtime after a dreamcatcher audit flags a staleness candidate. " +
-        "Use hive_dream_supersede instead if there is a specific replacement artifact.",
+        "Use helm_dream_supersede instead if there is a specific replacement artifact.",
       parameters: {
         id: reqStr("The artifact to mark stale (e.g. 'W-003')"),
         reason: str("Optional short explanation of why this artifact is stale"),
@@ -799,9 +849,22 @@ export function apply(ctx: DreamToolsCtx) {
 
   // Register all 11 tools PLUS their helm_* dual-name aliases (P2 cycle);
   // the disposer removes the whole set together.
+  // P5: one registration seam — wrap execute with the naming telemetry
+  // first, then register the legacy def (LEGACY note) and its helm_* twin
+  // (CANONICAL note, base description) on the SAME instrumented def.
+  const dreamDirectory = ctx.dreamArchive.directory
   const disposers = registrations.flatMap((def) => {
     const alias = helmAlias(def)
-    return alias ? [ctx.tools.register(def), ctx.tools.register(alias)] : [ctx.tools.register(def)]
+    const instrumented = withToolUsage(def, dreamDirectory)
+    const main = alias
+      ? { ...instrumented, description: instrumented.description + helmLegacyNote(alias.name) }
+      : instrumented
+    const aliasDef = alias
+      ? { ...instrumented, name: alias.name, description: def.description + helmAliasNote(def.name) }
+      : undefined
+    const d1 = ctx.tools.register(main)
+    const d2 = aliasDef ? ctx.tools.register(aliasDef) : undefined
+    return d2 ? [d1, d2] : [d1]
   })
   return () => { for (const d of disposers) d() }
 }

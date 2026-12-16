@@ -242,7 +242,7 @@ export function expectSubtaskArray(field: string, value: unknown): TransitionErr
       detail:
         `${field}[${at}] must be a record with a string \`content\`, but is ${argType(el)}: ${argPreview(el)}. ` +
         (typeof el === "string"
-          ? `A bare string is the common mistake here: the hive_board_create TOOL accepts subtasks as plain ` +
+          ? `A bare string is the common mistake here: the helm_chart_create TOOL accepts subtasks as plain ` +
             `strings and converts them for you, but this module is the shared write path and takes the ` +
             `converted form. Send [{ content: ${JSON.stringify(el)}, status: "pending" }].`
           : `Correct shape: ${field}: [{ content: "step one", status: "pending" }].`),
@@ -261,7 +261,7 @@ function validateCreateInit(init: CreateIdeaInit): TransitionErr | null {
       reason: "INVALID_STATUS",
       detail:
         `Cannot create an item with status "${init.status}". Ideas are born backlog or todo only — ` +
-        `in_progress and done are REACHED through transitions (hive_board_bind / hive_board_start / dream completion), ` +
+        `in_progress and done are REACHED through transitions (helm_chart_bind / hive_board_start / dream completion), ` +
         `never set directly. Creating in_progress without an owner_session would violate SCHEMA §3 invariant 1.`,
     }
   }

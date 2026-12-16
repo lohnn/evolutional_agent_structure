@@ -39,13 +39,13 @@ If no signals are present, warn the user that dreaming may be premature and ask 
 
 Before setting intention, gather the firsthand learnings that capabilities recorded while they worked. Background-dispatched capabilities run in isolated contexts that are gone by the time you dream — their journals are the only durable trace of what they actually experienced.
 
-Call the `hive_dream_harvest` tool. It reads every per-capability residue journal under `.opencode/dreams/raw/`, returns the accumulated deltas attributed per capability, and atomically archives the journals so the next session starts clean. (Pass `peek: true` only if you want to inspect without clearing — e.g. a premature/aborted dream.)
+Call the `helm_dream_harvest` tool. It reads every per-capability residue journal under `.opencode/dreams/raw/`, returns the accumulated deltas attributed per capability, and atomically archives the journals so the next session starts clean. (Pass `peek: true` only if you want to inspect without clearing — e.g. a premature/aborted dream.)
 
 Treat the harvested residue as **first-class feedstock alongside your own context**. It is raw and per-turn: it will contain duplication across re-awakenings, dead-ends that were later resolved, and half-formed signals. That is expected — resolving those into clean artifacts is exactly what the compression step (5) does. Do not skip the harvest because your own context feels sufficient; the richest warnings and shadows are usually the ones a capability hit firsthand and you only saw as a summary.
 
 If the harvest returns empty, proceed with your own context alone.
 
-Also call `hive_painpoints_harvest` here. It collects the HARNESS/WORKFLOW pain points that capabilities jotted while they worked (via `hive_note_painpoint`) and archives them so the next session starts clean. **Keep these strictly separate from dream residue: pain points are harness-fix candidates, NOT artifact feedstock.** Do NOT compress them into insights/warnings/songlines/shadows. Instead, surface them to the user (or hold them for a fresh-eyes workflow-improvement pass) as concrete problems to fix. If it returns empty, there's nothing to surface. (Use `hive_painpoints_list` instead if you only want to review open pain points without clearing them — e.g. outside a dream.)
+Also call `helm_painpoints_harvest` here. It collects the HARNESS/WORKFLOW pain points that capabilities jotted while they worked (via `helm_note_painpoint`) and archives them so the next session starts clean. **Keep these strictly separate from dream residue: pain points are harness-fix candidates, NOT artifact feedstock.** Do NOT compress them into insights/warnings/songlines/shadows. Instead, surface them to the user (or hold them for a fresh-eyes workflow-improvement pass) as concrete problems to fix. If it returns empty, there's nothing to surface. (Use `helm_painpoints_list` instead if you only want to review open pain points without clearing them — e.g. outside a dream.)
 
 ### 2. Set Intention
 
@@ -65,10 +65,10 @@ Determine the dream's focus. Ask the user or infer from context:
 
 ### 4. Open the Dream
 
-Call `hive_dream_begin` with the intention and context signals you determined in steps 2–3. The tool assigns the next DRM id, enforces the single-active invariant (refuses if another dream is already open), and writes the dream state file.
+Call `helm_dream_begin` with the intention and context signals you determined in steps 2–3. The tool assigns the next DRM id, enforces the single-active invariant (refuses if another dream is already open), and writes the dream state file.
 
 ```
-hive_dream_begin(
+helm_dream_begin(
   intention: "...",
   intention_type: CONSOLIDATION | COMPARATIVE | ABSTRACTION | ANOMALY | INTEGRATION,
   depth: "1" | "2" | "3",
@@ -93,7 +93,7 @@ A pre-compaction dream completes and archives **normally** (artifacts linked, mo
 
 The marker is recorded in the dream file as `pre_compaction: true|false` (a begin-time scalar, never mutated after), so readers of `dreams/history/*.yaml` can always tell a mid-session consolidation from a final dream.
 
-**Resuming after compaction:** when compaction later fires, the plugin re-injects the pointers automatically — the summarizer is told to preserve a dream-pointer block, and a `[HIVE]` digest message lands in the session afterwards naming each pre-compaction DRM and its artifact ids. You do not need to remember or re-derive anything: pull consolidated content back with `hive_dream_query(ids:"<artifact ids>")` or `hive_dream_rank` when you need it, and keep working. The final unflagged dream at end-of-work still closes the board item.
+**Resuming after compaction:** when compaction later fires, the plugin re-injects the pointers automatically — the summarizer is told to preserve a dream-pointer block, and a `[HIVE]` digest message lands in the session afterwards naming each pre-compaction DRM and its artifact ids. You do not need to remember or re-derive anything: pull consolidated content back with `helm_dream_query(ids:"<artifact ids>")` or `helm_dream_rank` when you need it, and keep working. The final unflagged dream at end-of-work still closes the board item.
 
 For reference, the tool writes a file of this shape to `dreams/active/DRM-NNN.yaml`:
 
@@ -138,12 +138,12 @@ For each category of accumulated knowledge, apply the compression appropriate to
 
 **Abyssal:** Compress principles into tendencies. "Property P is key" becomes a weighted affinity toward solutions that respect P, without explicitly naming it.
 
-As artifacts emerge, persist each one immediately with `hive_dream_artifact_create`. The tool assigns the next sequential ID, writes to the correct subdirectory, and returns the assigned id. Collect every returned id — you will pass them all to `hive_dream_complete` at the end.
+As artifacts emerge, persist each one immediately with `helm_dream_artifact_create`. The tool assigns the next sequential ID, writes to the correct subdirectory, and returns the assigned id. Collect every returned id — you will pass them all to `helm_dream_complete` at the end.
 
 #### Insight
 
 ```
-hive_dream_artifact_create(
+helm_dream_artifact_create(
   type: "insight",
   source_dream: "DRM-NNN",
   confidence: 0.0–1.0,
@@ -157,7 +157,7 @@ hive_dream_artifact_create(
 #### Warning
 
 ```
-hive_dream_artifact_create(
+helm_dream_artifact_create(
   type: "warning",
   source_dream: "DRM-NNN",
   confidence: 0.0–1.0,
@@ -170,7 +170,7 @@ hive_dream_artifact_create(
 #### Songline
 
 ```
-hive_dream_artifact_create(
+helm_dream_artifact_create(
   type: "songline",
   source_dream: "DRM-NNN",
   domain_tags: "tag-a,tag-b",
@@ -183,7 +183,7 @@ hive_dream_artifact_create(
 #### Shadow
 
 ```
-hive_dream_artifact_create(
+helm_dream_artifact_create(
   type: "shadow",
   source_dream: "DRM-NNN",
   weight: HIGH | MEDIUM | LOW,
@@ -207,24 +207,24 @@ Show the user what the dream produced:
 
 ### 7. Close the Dream
 
-Call `hive_dream_complete` with all the artifact ids produced during compression:
+Call `helm_dream_complete` with all the artifact ids produced during compression:
 
 ```
-hive_dream_complete(
+helm_dream_complete(
   artifact_ids: "I-048 W-019 SNG-018 SHADOW-005"   // space or newline-separated
 )
 ```
 
 The tool stamps `exit_time` and `status: COMPLETE`, links the artifact ids into the DRM arrays (bucketing by id prefix automatically), validates each artifact file exists, and atomically moves `dreams/active/DRM-NNN.yaml` to `dreams/history/DRM-NNN.yaml`. If any id is not found on disk it is warned but does not block completion. If the dream was begun with `pre_compaction: true`, completion leaves the session's board item untouched (still `in_progress` — work continues); otherwise completion promotes the owned item to done as usual.
 
-Harvested journals are already archived under `dreams/raw/.harvested/` by `hive_dream_harvest` — no manual cleanup needed. If a capability is re-awoken after the dream, it appends fresh deltas to a clean journal, which the next dream harvests.
+Harvested journals are already archived under `dreams/raw/.harvested/` by `helm_dream_harvest` — no manual cleanup needed. If a capability is re-awoken after the dream, it appends fresh deltas to a clean journal, which the next dream harvests.
 
 ## Acting on Audit Findings
 
 When dreamcatcher flags candidates for supersession or staleness (in its Audit output), dreamtime is responsible for applying the mutations:
 
-- **Supersede**: `hive_dream_supersede(id: "I-034", superseded_by: "I-047", reason: "...")`
-- **Mark stale**: `hive_dream_mark_stale(id: "W-003", reason: "...")`
+- **Supersede**: `helm_dream_supersede(id: "I-034", superseded_by: "I-047", reason: "...")`
+- **Mark stale**: `helm_dream_mark_stale(id: "W-003", reason: "...")`
 
 Both tools append the annotation to the artifact file while preserving its existing content byte-for-byte. Dreamcatcher never calls these directly — it only flags; dreamtime acts.
 
@@ -240,8 +240,8 @@ Both tools append the annotation to the artifact file while preserving its exist
 
 ## Notes
 
-- Only one dream can be active at a time. `hive_dream_begin` enforces this — it will refuse if a dream is already open and name the active one.
-- Dreaming consolidates two feedstocks: the coordinator's own context AND capability residue journals (harvested via `hive_dream_harvest`). Never dream on context alone when capabilities did the work.
+- Only one dream can be active at a time. `helm_dream_begin` enforces this — it will refuse if a dream is already open and name the active one.
+- Dreaming consolidates two feedstocks: the coordinator's own context AND capability residue journals (harvested via `helm_dream_harvest`). Never dream on context alone when capabilities did the work.
 - Artifacts persist permanently unless manually deleted.
 - The orient protocol in AGENTS.md reads these artifacts at session start.
 - Depth choice is a trade-off: precision for portability. Surface is precise but context-bound. Abyssal transfers everywhere but can't be cited.
