@@ -92,4 +92,19 @@ grep -Fq '@deepseek-ai/cordis-plugin-group@1.0.4' "$TRACE"
 grep -Fq '@deepseek-ai/cordis-plugin-group@1.0.4' dsh-hive-dist/dsh-hive-web.toml
 grep -q 'tarball mode: copied 12 kit tarballs' "$ROOT/updater.log"
 
+# Every @hive/* sibling dep in the shipped manifests must be rewritten to a
+# local tarball; one left as a bare version makes pnpm hit npm and 404.
+for archive in "${archives[@]}"; do
+  tar -xzOf "dsh-hive-dist/$archive" package/package.json \
+    | node -e '
+const pkg = JSON.parse(require("node:fs").readFileSync(0, "utf8"))
+require(process.argv[1]).hooks.readPackage(pkg)
+for (const [name, spec] of Object.entries(pkg.dependencies ?? {})) {
+  if (name.startsWith("@hive/") && !spec.startsWith("file:")) {
+    console.error(`${pkg.name}: ${name}@${spec} not rewritten by .pnpmfile.cjs`)
+    process.exit(1)
+  }
+}' "$PWD/dsh-hive-dist/.pnpmfile.cjs"
+done
+
 echo 'updater bootstrap test passed'
