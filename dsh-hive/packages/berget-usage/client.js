@@ -25,7 +25,7 @@ window.__ModuleLoader__.load({
   factory: (require) => {
     const React = require('react');
 
-    const CSS = '.berget-panel{height:100%;overflow-y:auto;box-sizing:border-box;padding:24px 28px 40px;font-size:13px;line-height:1.5}.berget-title-row{display:flex;align-items:center;gap:10px;margin-bottom:2px;flex-wrap:wrap}.berget-title{font-size:15px;font-weight:600}.berget-chip{display:inline-block;padding:0 8px;border-radius:999px;font-size:11px;border:1px solid rgba(128,128,128,.4);color:rgba(128,128,128,1);white-space:nowrap}.berget-chip-accent{border-color:#30a46c80;color:#30a46c}.berget-refresh{margin-left:auto}.berget-sub{color:rgba(128,128,128,.9);margin-bottom:14px}.berget-card{border:1px solid rgba(128,128,128,.28);border-radius:10px;padding:14px 16px;margin:0 0 12px}.berget-headline{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px}.berget-strong{font-weight:600}.berget-bigpct{font-size:26px;font-weight:700;font-variant-numeric:tabular-nums}.berget-track{position:relative;height:8px;border-radius:4px;background:rgba(128,128,128,.22);overflow:visible;margin:8px 0 10px}.berget-fill{position:absolute;left:0;top:0;height:100%;border-radius:4px;transition:width .4s ease}.berget-clock{position:absolute;top:-3px;bottom:-3px;width:2px;margin-left:-1px;background:rgba(255,255,255,.85);box-shadow:0 0 0 1px rgba(0,0,0,.45);border-radius:1px;pointer-events:none}.berget-muted{color:rgba(128,128,128,.9);font-size:12px}.berget-nums{display:flex;flex-direction:column;gap:2px;margin-top:6px}.berget-num-row{display:flex;gap:10px;font-size:12px}.berget-num-val{margin-left:auto;font-variant-numeric:tabular-nums}.berget-btn{border:1px solid rgba(128,128,128,.4);background:transparent;color:inherit;border-radius:6px;padding:4px 12px;cursor:pointer;font:inherit;font-size:12px}.berget-btn:hover{background:rgba(128,128,128,.14)}.berget-error-text{color:#e5484d;margin-top:8px;font-size:12px;white-space:pre-wrap;word-break:break-word}.berget-note{color:rgba(128,128,128,.9);font-size:12px}.berget-section{margin:18px 0 8px;font-size:11px;font-weight:600;letter-spacing:.05em;text-transform:uppercase;color:rgba(128,128,128,.9)}.berget-model-row{display:flex;gap:8px;font-size:12px;align-items:center}.berget-dot{width:7px;height:7px;border-radius:50%;flex-shrink:0}.berget-model-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.berget-model-val{margin-left:auto;font-variant-numeric:tabular-nums;flex-shrink:0;text-align:right}.berget-models{margin-top:8px;display:flex;flex-direction:column;gap:3px}.berget-period-name{font-weight:600;letter-spacing:.04em;font-size:11px;text-transform:uppercase}.berget-pct{margin-left:auto;font-variant-numeric:tabular-nums;text-align:right}.berget-limits{width:100%;border-collapse:collapse;font-size:12px}.berget-limits th{text-align:right;font-weight:500;color:rgba(128,128,128,.9);padding:3px 0 3px 12px;font-size:11px;text-transform:uppercase;letter-spacing:.04em}.berget-limits td{padding:3px 0 3px 12px;font-variant-numeric:tabular-nums;text-align:right}.berget-limits th:first-child,.berget-limits td:first-child{text-align:left;padding-left:0}.berget-limits td:first-child{max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.berget-warn{color:#f5a524;font-weight:600}';
+    const CSS = '.berget-panel{height:100%;overflow-y:auto;box-sizing:border-box;padding:24px 28px 40px;font-size:13px;line-height:1.5}.berget-title-row{display:flex;align-items:center;gap:10px;margin-bottom:2px;flex-wrap:wrap}.berget-title{font-size:15px;font-weight:600}.berget-chip{display:inline-block;padding:0 8px;border-radius:999px;font-size:11px;border:1px solid rgba(128,128,128,.4);color:rgba(128,128,128,1);white-space:nowrap}.berget-chip-accent{border-color:#30a46c80;color:#30a46c}.berget-refresh{margin-left:auto}.berget-sub{color:rgba(128,128,128,.9);margin-bottom:14px}.berget-card{border:1px solid rgba(128,128,128,.28);border-radius:10px;padding:14px 16px;margin:0 0 12px}.berget-headline{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px}.berget-strong{font-weight:600}.berget-bigpct{font-size:26px;font-weight:700;font-variant-numeric:tabular-nums}.berget-track{position:relative;height:8px;border-radius:4px;background:rgba(128,128,128,.22);overflow:visible;margin:8px 0 10px}.berget-fill{position:absolute;left:0;top:0;height:100%;border-radius:4px;transition:width .4s ease}.berget-clock{position:absolute;top:-3px;bottom:-3px;width:2px;margin-left:-1px;background:rgba(255,255,255,.85);box-shadow:0 0 0 1px rgba(0,0,0,.45);border-radius:1px;pointer-events:none}.berget-muted{color:rgba(128,128,128,.9);font-size:12px}.berget-nums{display:flex;flex-direction:column;gap:2px;margin-top:6px}.berget-num-row{display:flex;gap:10px;font-size:12px}.berget-num-val{margin-left:auto;font-variant-numeric:tabular-nums}.berget-btn{border:1px solid rgba(128,128,128,.4);background:transparent;color:inherit;border-radius:6px;padding:4px 12px;cursor:pointer;font:inherit;font-size:12px}.berget-btn:hover{background:rgba(128,128,128,.14)}.berget-error-text{color:#e5484d;margin-top:8px;font-size:12px;white-space:pre-wrap;word-break:break-word}.berget-note{color:rgba(128,128,128,.9);font-size:12px}.berget-section{margin:18px 0 8px;font-size:11px;font-weight:600;letter-spacing:.05em;text-transform:uppercase;color:rgba(128,128,128,.9)}.berget-model-row{display:flex;gap:8px;font-size:12px;align-items:center}.berget-dot{width:7px;height:7px;border-radius:50%;flex-shrink:0}.berget-model-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.berget-model-val{margin-left:auto;font-variant-numeric:tabular-nums;flex-shrink:0;text-align:right}.berget-models{margin-top:8px;display:flex;flex-direction:column;gap:3px}.berget-period-name{font-weight:600;letter-spacing:.04em;font-size:11px;text-transform:uppercase}.berget-pct{margin-left:auto;font-variant-numeric:tabular-nums;text-align:right}.berget-auth{margin-bottom:16px}.berget-btnrow{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap}.berget-btn-accent{border-color:#30a46c80;color:#30a46c}.berget-btn-danger{border-color:#e5484d80;color:#e5484d}.berget-btn:disabled{opacity:.5;cursor:default}.berget-auth-flow{margin-top:12px;display:flex;flex-direction:column;gap:6px;font-size:12px;color:rgba(128,128,128,.95)}.berget-auth-flow a{color:#30a46c}.berget-auth-flow code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;background:rgba(128,128,128,.14);border-radius:4px;padding:1px 5px}.berget-auth-pasterow{display:flex;gap:8px;flex-wrap:wrap;margin-top:4px}.berget-input{flex:1;min-width:260px;font:inherit;font-size:12px;color:inherit;background:transparent;border:1px solid rgba(128,128,128,.4);border-radius:6px;padding:5px 10px}.berget-input::placeholder{color:rgba(128,128,128,.6)}.berget-ok-text{color:#30a46c;margin-top:8px;font-size:12px}.berget-smallinput{width:340px}.berget-limits{width:100%;border-collapse:collapse;font-size:12px}.berget-limits th{text-align:right;font-weight:500;color:rgba(128,128,128,.9);padding:3px 0 3px 12px;font-size:11px;text-transform:uppercase;letter-spacing:.04em}.berget-limits td{padding:3px 0 3px 12px;font-variant-numeric:tabular-nums;text-align:right}.berget-limits th:first-child,.berget-limits td:first-child{text-align:left;padding-left:0}.berget-limits td:first-child{max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.berget-warn{color:#f5a524;font-weight:600}';
 
     // Rolling window lengths inferred from Berget's limiter (reset offsets are
     // consistent with 24h / 7d / 30d windows anchored at first usage).
@@ -33,6 +33,24 @@ window.__ModuleLoader__.load({
     const PERIOD_WINDOW_LABEL = { daily: '24h', weekly: '7d', monthly: '30d' };
 
     const SNAPSHOT_URL = '/api/berget-usage/snapshot';
+    const AUTH_URL = '/api/berget-usage/auth';
+    const LOGIN_START_URL = '/api/berget-usage/auth/login/start';
+    const LOGIN_FINISH_URL = '/api/berget-usage/auth/login/finish';
+    const LOGOUT_URL = '/api/berget-usage/auth/logout';
+    const MODEL_TEST_URL = '/api/berget-usage/model-test';
+    // Same default as ./auth.js DEFAULT_TEST_MODEL (client is standalone — keep in sync).
+    const DEFAULT_TEST_MODEL = 'deepseek-ai/DeepSeek-V4.1-Flash-1214';
+    // Same callback port as ./auth.js PKCE_CALLBACK_PORT (opencode-berget-auth parity).
+    const PKCE_CALLBACK_PORT = 8787;
+
+    function authPost(url, body) {
+      return fetch(url, {
+        method: 'POST',
+        cache: 'no-store',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body || {}),
+      }).then((res) => res.json().catch(() => ({})));
+    }
 
     const fmtEur = (cents) => (typeof cents === 'number' && isFinite(cents)) ? '€ ' + (cents / 100).toFixed(2) : '—';
     const fmtDate = (iso) => (typeof iso === 'string' && iso.length >= 10) ? iso.slice(0, 10) : '—';
@@ -193,6 +211,239 @@ window.__ModuleLoader__.load({
         React.createElement('table', { className: 'berget-limits' }, React.createElement('tbody', null, [head].concat(rows))));
     }
 
+    // ── WI-126 login card ────────────────────────────────────────────────
+    //
+    // Truthful auth state for the Berget credential that feeds the panel
+    // (and the dsh Berget model route). Server states come from the
+    // dsh-berget-refresh `bergetAuth` service via GET /api/berget-usage/auth.
+    // No token ever crosses this surface — only state names and timestamps.
+    function formatCountdown(msLeft) {
+      if (typeof msLeft !== 'number' || !isFinite(msLeft)) return null;
+      if (msLeft <= 0) return 'expired';
+      const s = Math.floor(msLeft / 1000);
+      if (s >= 3600) return Math.floor(s / 3600) + 'h ' + Math.floor((s % 3600) / 60) + 'm';
+      if (s >= 60) return Math.floor(s / 60) + 'm';
+      return s + 's';
+    }
+
+    function BergetAuthCard(props) {
+      const ctx = apply_ctx;
+      const statusState = React.useState({ phase: 'loading', data: null });
+      const status = statusState[0], setStatus = statusState[1];
+      const flowState = React.useState({ phase: 'idle' }); // idle|starting|awaiting-paste|finishing
+      const flow = flowState[0];
+      // Effect closures (the 30s poll) must read the LIVE flow phase, not the
+      // first-render closure — keep a ref in lockstep with the state.
+      const flowRef = React.useRef(flowState[0]);
+      const setFlow = (next) => {
+        flowState[1]((prev) => {
+          const value = typeof next === 'function' ? next(prev) : next;
+          flowRef.current = value;
+          return value;
+        });
+      };
+      const pasteState = React.useState('');
+      const paste = pasteState[0], setPaste = pasteState[1];
+      const flowErrorState = React.useState(null);
+      const flowError = flowErrorState[0], setFlowError = flowErrorState[1];
+      const busyState = React.useState(null); // 'logout' | 'model-test' | null
+      const busy = busyState[0], setBusy = busyState[1];
+      const testState = React.useState(null); // model-test result
+      const test = testState[0], setTest = testState[1];
+      const modelState = React.useState(DEFAULT_TEST_MODEL);
+      const model = modelState[0], setModel = modelState[1];
+      const tickState = React.useState(null);
+      const tick = tickState[0], setTick = tickState[1];
+
+      const loadStatus = () => fetch(AUTH_URL, { cache: 'no-store' })
+        .then((res) => res.json().catch(() => ({})))
+        .then((data) => {
+          const d = data && typeof data === 'object' ? data : {};
+          setStatus({ phase: 'ready', data: d });
+          if (d.state === 'signed-in' && (flowRef.current.phase === 'starting' || flowRef.current.phase === 'finishing')) {
+            setFlow({ phase: 'idle' });
+            setPaste('');
+            setFlowError(null);
+          }
+        })
+        .catch((err) => setStatus({ phase: 'error', data: { state: 'unreachable', lastError: String(err) } }));
+
+      React.useEffect(() => {
+        loadStatus();
+        return typeof ctx.interval === 'function' ? ctx.interval(loadStatus, 30 * 1000) : undefined;
+      }, []);
+      React.useEffect(() => {
+        return typeof ctx.interval === 'function' ? ctx.interval(() => setTick(Date.now()), 5000) : undefined;
+      }, []);
+      const nowMs = tick || Date.now();
+
+      const startLogin = () => {
+        setFlowError(null);
+        setFlow({ phase: 'starting' });
+        authPost(LOGIN_START_URL, {}).then((r) => {
+          if (r && r.ok === true) {
+            setFlow({ phase: 'awaiting-paste', authorizeUrl: r.authorizeUrl, redirectUri: r.redirectUri, expiresAt: r.expiresAt });
+          } else {
+            setFlow({ phase: 'idle' });
+            setFlowError((r && (r.error || r.reason)) || 'login start failed');
+          }
+        }).catch((err) => {
+          setFlow({ phase: 'idle' });
+          setFlowError(String(err));
+        });
+      };
+
+      const finishLogin = () => {
+        if (!paste || paste.trim().length === 0) {
+          setFlowError('Paste the redirect URL from the browser address bar (or just the code).');
+          return;
+        }
+        setFlowError(null);
+        setFlow({ phase: 'finishing', ...flow });
+        authPost(LOGIN_FINISH_URL, { paste: paste.trim() }).then((r) => {
+          if (r && r.ok === true) {
+            setFlow({ phase: 'idle' });
+            setPaste('');
+            loadStatus();
+            if (props.onAuthChange) props.onAuthChange();
+          } else {
+            setFlow({ phase: 'awaiting-paste', ...flow });
+            setFlowError(
+              'Login failed' +
+              (r && r.reason ? ' (' + r.reason + ')' : '') +
+              (r && r.errorDescription ? ': ' + r.errorDescription : (r && r.error ? ': ' + r.error : '')),
+            );
+          }
+        }).catch((err) => {
+          setFlow({ phase: 'idle' });
+          setFlowError(String(err));
+        });
+      };
+
+      const logout = () => {
+        setBusy('logout');
+        setFlowError(null);
+        authPost(LOGOUT_URL, {}).then(() => {
+          setBusy(null);
+          loadStatus();
+          if (props.onAuthChange) props.onAuthChange();
+        }).catch((err) => {
+          setBusy(null);
+          setFlowError(String(err));
+        });
+      };
+
+      const runModelTest = () => {
+        setBusy('model-test');
+        setTest(null);
+        authPost(MODEL_TEST_URL, { model: model }).then((r) => {
+          setBusy(null);
+          setTest(r && typeof r === 'object' ? r : { ok: false, reason: 'bad-reply' });
+        }).catch((err) => {
+          setBusy(null);
+          setTest({ ok: false, reason: 'network', error: String(err) });
+        });
+      };
+
+      const cancelFlow = () => {
+        setFlow({ phase: 'idle' });
+        setPaste('');
+        setFlowError(null);
+      };
+
+      if (status.phase === 'loading') {
+        return React.createElement('div', { className: 'berget-card berget-auth' },
+          React.createElement('div', { className: 'berget-muted' }, 'Checking Berget login…'));
+      }
+
+      const s = status.data || {};
+      const st = s.state;
+
+      const titleRow = React.createElement('div', { className: 'berget-headline', key: 'h' },
+        React.createElement('span', { className: 'berget-strong' }, 'Berget login'),
+        st === 'signed-in' ? React.createElement(StatusChip, { key: 'chip', text: 'signed in', accent: true }) : null,
+        st === 'expired' ? React.createElement(StatusChip, { key: 'chip', text: 'token expired' }) : null,
+        st === 'signed-out' ? React.createElement(StatusChip, { key: 'chip', text: 'signed out' }) : null,
+        st === 'auth-unavailable' ? React.createElement(StatusChip, { key: 'chip', text: 'auth service offline' }) : null,
+        st === 'unreachable' ? React.createElement(StatusChip, { key: 'chip', text: 'unreachable' }) : null,
+        flow.phase === 'awaiting-paste' || flow.phase === 'finishing' ? React.createElement(StatusChip, { key: 'flowchip', text: 'login in progress' }) : null);
+
+      const kids = [titleRow];
+
+      if (st === 'auth-unavailable') {
+        kids.push(React.createElement('div', { className: 'berget-muted' },
+          'The credential/refresh service (dsh-berget-refresh) is not composed in this boot, so login cannot persist. This panel will still show usage if a token already exists.'));
+      } else if (st === 'signed-in') {
+        const left = formatCountdown(typeof s.expires === 'number' ? s.expires - nowMs : null);
+        kids.push(React.createElement('div', { className: 'berget-muted' },
+          'Access token valid for ' + (left || 'an unknown window') +
+          ' — it refreshes automatically (rotating refresh token, persists across restarts).'));
+        kids.push(React.createElement('div', { className: 'berget-btnrow', key: 'btns' },
+          React.createElement('button', { className: 'berget-btn', onClick: runModelTest, disabled: busy !== null }, busy === 'model-test' ? 'Testing…' : 'Test model call'),
+          React.createElement('button', { className: 'berget-btn berget-btn-danger', onClick: logout, disabled: busy !== null }, busy === 'logout' ? 'Disconnecting…' : 'Disconnect')));
+        if (test) {
+          kids.push(React.createElement('div', { key: 'test', className: test.ok === true ? 'berget-ok-text' : 'berget-error-text' },
+            test.ok === true
+              ? 'Model call succeeded — ' + test.model + ' (' + test.latencyMs + ' ms' + (test.finishReason ? ', finish ' + test.finishReason : '') + ')'
+              : 'Model call failed — ' + (test.reason || 'error') +
+                (test.httpStatus ? ' (HTTP ' + test.httpStatus + ')' : '') +
+                (test.error ? (test.reason === 'auth-rejected' ? ': token rejected — try refreshing or logging in again' : ': ' + test.error) : '')));
+        }
+      } else if (st === 'expired') {
+        kids.push(React.createElement('div', { className: 'berget-muted' },
+          'The stored access token has expired. The refresher rotates it automatically; a failing refresh shows here as an error. If refreshes keep failing (revoked login), sign in again below.'));
+        if (typeof s.lastError === 'string' && s.lastError.length > 0) {
+          kids.push(React.createElement('div', { className: 'berget-error-text' }, s.lastError));
+        }
+        kids.push(React.createElement('div', { className: 'berget-btnrow', key: 'btns2' },
+          React.createElement('button', { className: 'berget-btn', onClick: startLogin, disabled: flow.phase !== 'idle' }, 'Sign in again')));
+      } else if (st === 'signed-out') {
+        kids.push(React.createElement('div', { className: 'berget-muted' },
+          'No Berget credential is stored. Sign in once from here — it feeds both this panel and the Berget model route.'));
+        if (flow.phase === 'idle') {
+          kids.push(React.createElement('div', { className: 'berget-btnrow', key: 'btns' },
+            React.createElement('button', { className: 'berget-btn berget-btn-accent', onClick: startLogin }, 'Sign in with Berget')));
+        }
+      } else {
+        // unreachable / other: show the truth, keep the retry affordance
+        kids.push(React.createElement('div', { className: 'berget-muted' },
+          'Berget auth status is unavailable.',
+          typeof s.lastError === 'string' && s.lastError.length > 0 ? ' (' + s.lastError + ')' : ''));
+        kids.push(React.createElement('div', { className: 'berget-btnrow', key: 'btns' },
+          React.createElement('button', { className: 'berget-btn', onClick: loadStatus }, 'Retry')));
+      }
+
+      if (flow.phase === 'awaiting-paste' || flow.phase === 'finishing') {
+        const base = flow.authorizeUrl || '';
+        kids.push(React.createElement('div', { className: 'berget-auth-flow', key: 'flow' },
+          React.createElement('div', null,
+            React.createElement('a', { href: base, target: '_blank', rel: 'noreferrer' }, '1. Open the Berget sign-in page'),
+            ' (new tab), complete the login personally.'),
+          React.createElement('div', null,
+            '2. After sign-in the browser lands on a dead ', React.createElement('code', null, 'localhost:' + (flow.redirectUri ? new URL(flow.redirectUri).port : PKCE_CALLBACK_PORT) + '/callback') , ' page — that is expected. Copy its full address.'),
+          React.createElement('div', { className: 'berget-auth-pasterow' },
+            React.createElement('input', {
+              className: 'berget-input',
+              type: 'text',
+              placeholder: 'Paste the redirect URL (or just the code)',
+              value: paste,
+              onChange: (e) => setPaste(e.target.value),
+              disabled: flow.phase === 'finishing',
+              spellCheck: false,
+              autoComplete: 'off',
+            }),
+            React.createElement('button', { className: 'berget-btn berget-btn-accent', onClick: finishLogin, disabled: flow.phase === 'finishing' },
+              flow.phase === 'finishing' ? 'Finishing…' : 'Complete login'),
+            React.createElement('button', { className: 'berget-btn', onClick: cancelFlow, disabled: flow.phase === 'finishing' }, 'Cancel'))));
+      }
+
+      if (flowError) {
+        kids.push(React.createElement('div', { className: 'berget-error-text', key: 'flowerr' }, String(flowError)));
+      }
+
+      return React.createElement('div', { className: 'berget-card berget-auth' }, kids);
+    }
+
     function BergetPanel() {
       const state = React.useState({ phase: 'loading', data: null, at: null });
       const view = state[0], setView = state[1];
@@ -215,12 +466,13 @@ window.__ModuleLoader__.load({
           React.createElement('div', { className: 'berget-title-row' },
             React.createElement('span', { className: 'berget-title' }, 'Berget'),
             React.createElement('button', { className: 'berget-btn berget-refresh', onClick: load }, 'Refresh')),
-          React.createElement('div', { className: 'berget-sub' }, 'Fetching account status…'));
+          React.createElement('div', { className: 'berget-sub' }, 'Fetching account status…'),
+          React.createElement(BergetAuthCard, { onAuthChange: load }));
       }
       if (view.phase !== 'ready' || !view.data) {
         const reason = view.data && view.data.reason;
         let message = (view.data && view.data.error) || 'Snapshot failed.';
-        if (reason === 'no-token') message = 'No Berget credential found on the host. The Berget Code login credential is fed by dsh-berget-refresh — run `berget code init` or `opencode auth login` (berget) once, then Refresh.';
+        if (reason === 'no-token') message = 'No Berget credential found on the host. Sign in from the login card below — it feeds both this panel and the Berget model route.';
         if (reason === 'network') message = 'Could not reach the host snapshot route (' + SNAPSHOT_URL + '). ' + ((view.data && view.data.error) || '');
         return React.createElement('div', { className: 'berget-panel' },
           React.createElement('div', { className: 'berget-title-row' },
@@ -228,7 +480,8 @@ window.__ModuleLoader__.load({
             React.createElement('button', { className: 'berget-btn berget-refresh', onClick: load }, 'Refresh')),
           React.createElement('div', { className: 'berget-card' },
             React.createElement('div', null, 'Could not load Berget status.'),
-            React.createElement('div', { className: 'berget-error-text' }, message)));
+            React.createElement('div', { className: 'berget-error-text' }, message)),
+          React.createElement(BergetAuthCard, { onAuthChange: load }));
       }
 
       const snap = view.data;
@@ -286,6 +539,7 @@ window.__ModuleLoader__.load({
           React.createElement('span', { className: 'berget-title' }, 'Berget'), chips,
           React.createElement('button', { className: 'berget-btn berget-refresh', onClick: load }, 'Refresh')),
         React.createElement('div', { className: 'berget-sub' }, whoami || 'api.berget.ai'),
+        React.createElement(BergetAuthCard, { onAuthChange: load }),
         subscriptions.length > 0 ? React.createElement('div', { className: 'berget-section' }, 'Subscription') : null,
         subCards,
         creditsCard ? React.createElement('div', { className: 'berget-section' }, 'Balance') : null,

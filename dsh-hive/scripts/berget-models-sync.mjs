@@ -265,6 +265,29 @@ const devLimits = modelsDev?.berget?.models ?? {};
 const ids = [...chatCtx.keys()];
 process.stderr.write(`[berget-models-sync] ${ids.length} chat models on the endpoint\n`);
 
+// Non-chat catalog growth — the subscription can add surfaces the chat
+// listing does not carry (systemone QA-over-state, speech-to-text, embeddings,
+// rerank). None of them has a chat wire contract, so none is routed into the
+// models block (dropping them there is why /v1/models/chat is the source of
+// ids), but their ABSENCE-by-design must stay visible: the operator learns the
+// subscription changed only if the sync says so. Print-only; a model that
+// Berget later promotes into /v1/models/chat appears as a normal "+ added".
+const nonChatIds = [...richById.keys()].filter((id) => !chatCtx.has(id));
+if (nonChatIds.length) {
+  process.stderr.write(
+    `[berget-models-sync] ${nonChatIds.length} non-chat entr${nonChatIds.length === 1 ? 'y' : 'ies'} on /v1/models/ beyond the chat listing — visible to the operator, not routed into dsh (no chat wire contract):\n`,
+  );
+  for (const id of [...nonChatIds].sort()) {
+    const m = richById.get(id) ?? {};
+    const bits = [
+      m.lifecycle_status && m.lifecycle_status !== 'active' ? m.lifecycle_status : undefined,
+      m.capabilities?.vision ? 'vision' : undefined,
+    ].filter(Boolean);
+    process.stderr.write(`[berget-models-sync]   - ${id}${bits.length ? ` (${bits.join(', ')})` : ''}\n`);
+  }
+  process.stderr.write('[berget-models-sync]   (confirmed non-chat Berget surfaces: /v1/systemone/, /v1/audio/transcriptions, /v1/embeddings/, /v1/rerank/)\n');
+}
+
 const targets = await discoverTargets();
 if (!targets.length) {
   console.error('[berget-models-sync] no config carries a berget models block (looked in $DSH_HOME/settings.yaml and $DSH_HOME/profiles/*/cordis.patch.yml) — refusing');
