@@ -7,12 +7,14 @@
   "main": "./index.js",
   "exports": {
     ".": "./index.js",
+    "./auth": "./auth.js",
     "./client": "./client.js",
     "./package.json": "./package.json"
   },
   "files": [
     "index.js",
     "client.js",
+    "auth.js",
     "cordis.patch.yml"
   ],
   "scripts": {

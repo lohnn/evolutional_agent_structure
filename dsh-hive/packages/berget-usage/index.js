@@ -12,6 +12,12 @@
  *   GET /api/berget-usage/snapshot
  *     -> { ok, error, tokenSource, seat, subscriptions, credits,
  *          seatBudget, seatBudgetReason }
+ *   GET /api/berget-usage/auth
+ *   POST /api/berget-usage/auth/login/start   (PKCE authorize URL; paste-back flow)
+ *   POST /api/berget-usage/auth/login/finish  (code exchange; persists via the
+ *                                             bergetAuth single-writer service)
+ *   POST /api/berget-usage/auth/logout        (revoke + purge credentials)
+ *   (all auth routes registered in ./auth.js — see registerAuthRoutes)
  *
  * Endpoints (all GET, Bearer auth):
  *   /v1/auth/status    -> seat id + tier + user (seat resolution)
@@ -32,6 +38,8 @@
  * The client half makes the same tab-vs-standalone decision from the boot
  * manifest.
  */
+
+import { registerAuthRoutes } from './auth.js';
 
 export const name = 'dsh-berget-usage';
 export const inject = ['credentials', 'subprocess'];
@@ -289,6 +297,11 @@ export function apply(ctx) {
   }), 'berget-usage snapshot route');
 
   log.info?.('[dsh-berget-usage] snapshot route registered at %s', ROUTE_PATH);
+
+  // WI-126: the login/logout/status surface for the Usage page. Auth routes
+  // ride the same web-server registration seat; credential writes stay with
+  // dsh-berget-refresh's `bergetAuth` service (probed per request).
+  registerAuthRoutes({ webServer, ctx, log, resolveToken: () => resolveToken(ctx, log), apiBase: API });
 
   // Optional provider-usage registry row (see dsh-provider-usage/README.md).
   // Rides a ctx.inject WAIT rather than a ctx.get-at-apply-time probe:
