@@ -395,9 +395,6 @@ window.__ModuleLoader__.load({
         if (typeof s.lastError === 'string' && s.lastError.length > 0) {
           kids.push(React.createElement('div', { className: 'berget-error-text' }, s.lastError));
         }
-        if (s.credentialFed === false) {
-          kids.push(React.createElement('div', { className: 'berget-btnrow', key: 'btns' }));
-        }
         kids.push(React.createElement('div', { className: 'berget-btnrow', key: 'btns2' },
           React.createElement('button', { className: 'berget-btn', onClick: startLogin, disabled: flow.phase !== 'idle' }, 'Sign in again')));
       } else if (st === 'signed-out') {

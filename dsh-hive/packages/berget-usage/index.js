@@ -17,6 +17,7 @@
  *   POST /api/berget-usage/auth/login/finish  (code exchange; persists via the
  *                                             bergetAuth single-writer service)
  *   POST /api/berget-usage/auth/logout        (revoke + purge credentials)
+ *   POST /api/berget-usage/model-test         (real call via the credential; sanitized)
  *   (all auth routes registered in ./auth.js — see registerAuthRoutes)
  *
  * Endpoints (all GET, Bearer auth):
