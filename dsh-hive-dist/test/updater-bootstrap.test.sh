@@ -73,7 +73,7 @@ archives=(
   hive-dsh-painpoints-0.0.8.tgz
   hive-dsh-tools-0.0.10.tgz
   dsh-berget-refresh-0.1.9.tgz
-  dsh-berget-usage-0.2.6.tgz
+  dsh-berget-usage-0.2.7.tgz
   dsh-provider-usage-0.1.5.tgz
   dsh-web-search-searxng-0.5.7.tgz
 )

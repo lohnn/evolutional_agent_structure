@@ -524,7 +524,7 @@ KIT_TARBALLS=(
   hive-dsh-painpoints-0.0.8.tgz
   hive-dsh-tools-0.0.10.tgz
   dsh-berget-refresh-0.1.9.tgz
-  dsh-berget-usage-0.2.6.tgz
+  dsh-berget-usage-0.2.7.tgz
   dsh-provider-usage-0.1.5.tgz
   dsh-web-search-searxng-0.5.7.tgz
 )
@@ -596,7 +596,7 @@ if [ "$HAS_KIT_TARBALLS" = "1" ] && [ "${DSH_HIVE_GIT_MODE:-0}" != "1" ]; then
     file:./hive-dsh-painpoints-0.0.8.tgz
     file:./hive-dsh-tools-0.0.10.tgz
     file:./dsh-berget-refresh-0.1.9.tgz
-    file:./dsh-berget-usage-0.2.6.tgz
+    file:./dsh-berget-usage-0.2.7.tgz
     file:./dsh-provider-usage-0.1.5.tgz
     file:./dsh-web-search-searxng-0.5.7.tgz
   )
