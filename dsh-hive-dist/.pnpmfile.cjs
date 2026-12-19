@@ -48,8 +48,8 @@ const TARBALLS = {
   "@hive/dsh-hivemind": TARBALL_FILE("hive-dsh-hivemind-0.0.8.tgz"),
   "@hive/dsh-painpoints": TARBALL_FILE("hive-dsh-painpoints-0.0.8.tgz"),
   "@hive/dsh-tools": TARBALL_FILE("hive-dsh-tools-0.0.10.tgz"),
-  "dsh-berget-refresh": TARBALL_FILE("dsh-berget-refresh-0.1.7.tgz"),
-  "dsh-berget-usage": TARBALL_FILE("dsh-berget-usage-0.2.4.tgz"),
+  "dsh-berget-refresh": TARBALL_FILE("dsh-berget-refresh-0.1.8.tgz"),
+  "dsh-berget-usage": TARBALL_FILE("dsh-berget-usage-0.2.5.tgz"),
   "dsh-provider-usage": TARBALL_FILE("dsh-provider-usage-0.1.5.tgz"),
   "dsh-web-search-searxng": TARBALL_FILE("dsh-web-search-searxng-0.5.7.tgz"),
 }
