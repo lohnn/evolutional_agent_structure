@@ -184,7 +184,8 @@ test('flow: start requires the bergetAuth service (truthful unavailability)', as
   const res = await routes.startLogin();
   assert.equal(res.ok, false);
   assert.equal(res.reason, 'auth-service-unavailable');
-  assert.equal(routes.authStatus().state, 'auth-unavailable');
+  const st = await routes.authStatus();
+  assert.equal(st.state, 'auth-unavailable');
 });
 
 test('flow: startLogin issues a pending attempt whose URL holds the verifier partner, never the verifier', async () => {
@@ -315,6 +316,38 @@ test('flow: persist-failure when the service rejects the ingest', async () => {
   assert.equal(res.ok, false);
   assert.equal(res.reason, 'persist-failed');
   assert.equal(res.error, 'credential lock busy');
+});
+
+test('flow: status resolves through the service (no leaked promise into the route body)', async () => {
+  const { routes, setTokens } = makeDeps();
+  setTokens({ access: 'x', refresh: 'x' });
+  const status = await routes.authStatus();
+  assert.equal(status.composed, true);
+  assert.equal(status.state, 'signed-in');
+  assert.equal(typeof status.expires, 'number');
+
+  // The registered GET handler must also await it: fire the captured handler
+  // with a stubbed response pair and parse the JSON body.
+  const calls2 = [];
+  const { registerAuthRoutes } = await import('../auth.js');
+  const handlers = {};
+  const ctx = {
+    effect: (cb) => { cb(); return cb; },
+    get: () => ({ status: async () => ({ composed: true, state: 'signed-in', expires: 123 }) }),
+  };
+  registerAuthRoutes({
+    webServer: { register: (r) => { handlers[r.path] = r.handler; return () => {}; } },
+    ctx,
+    log: { info() {}, warn() {}, error() {} },
+  });
+  const res = {
+    writeHead: (code, hdrs) => calls2.push(['head', code, hdrs]),
+    end: (body) => calls2.push(['end', body]),
+  };
+  await handlers['/api/berget-usage/auth']({ headers: {} }, res);
+  const body = JSON.parse(calls2.find((c) => c[0] === 'end')[1]);
+  assert.equal(body.composed, true);
+  assert.equal(body.state, 'signed-in');
 });
 
 test('flow: logout delegates to the service', async () => {

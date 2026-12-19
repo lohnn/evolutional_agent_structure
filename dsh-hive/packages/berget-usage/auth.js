@@ -384,7 +384,7 @@ export function createAuthRoutes(deps = {}) {
     logout,
     modelTest,
     /** Status truth: delegated to the single-writer service when composed. */
-    authStatus() {
+    async authStatus() {
       const auth = bergetAuth();
       if (!auth) return { composed: false, state: 'auth-unavailable' };
       return auth.status();
@@ -428,7 +428,7 @@ export function registerAuthRoutes({ webServer, ctx, log = console, resolveToken
     {
       route: { kind: 'exact', path: '/api/berget-usage/auth' },
       handler: async (req, res) => {
-        json(res, 200, routes.authStatus());
+        json(res, 200, await routes.authStatus());
       },
     },
     {
