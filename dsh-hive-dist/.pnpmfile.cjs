@@ -44,7 +44,7 @@ const TARBALLS = {
   "@hive/dsh-board": TARBALL_FILE("hive-dsh-board-0.1.21.tgz"),
   "@hive/dsh-dream-archive": TARBALL_FILE("hive-dsh-dream-archive-0.0.7.tgz"),
   "@hive/dsh-evolution": TARBALL_FILE("hive-dsh-evolution-0.0.19.tgz"),
-  "@hive/dsh-helm": TARBALL_FILE("hive-dsh-helm-0.0.10.tgz"),
+  "@hive/dsh-helm": TARBALL_FILE("hive-dsh-helm-0.0.11.tgz"),
   "@hive/dsh-hivemind": TARBALL_FILE("hive-dsh-hivemind-0.0.8.tgz"),
   "@hive/dsh-painpoints": TARBALL_FILE("hive-dsh-painpoints-0.0.8.tgz"),
   "@hive/dsh-tools": TARBALL_FILE("hive-dsh-tools-0.0.10.tgz"),
