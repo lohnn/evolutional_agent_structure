@@ -34,11 +34,16 @@ the updater-bootstrap + kit-freshness gates). CI fails a PR whose package source
 are newer than their committed tarball — the #59/#60 board-buttons miss (source
 merged twice, no repack, kit machines sat on 0.1.5).
 
-Prereqs for all ways: **Node ≥ 24.22.3 (24.x) or ≥ 26.13.1, pnpm 11, git** (Way A's cohort is
+Prereqs for all ways: **Node ≥ 24.22.3 (24.x) or ≥ 26.13.1, pnpm 10.x or ≥ 12, git** (Way A's cohort is
 git-hosted; pnpm `dlx` likewise needs it. The node floor follows the dsh
 0.3.0-rc.2 cohort's `engines` requirement on the CLI package — was node ≥ 24.9
 through the 0.2.2 corridor, node 22+ before that), and a model-provider credential —
 see "Shared notes" (the step people miss).
+
+Avoid pnpm 11: its `allowBuilds` matcher rejects even the exact keys it prints,
+so the updater's git fallback cannot approve the cohort's builds (it warns when
+it detects 11.x). Use the major the profile was first installed with — pnpm 10
+refuses to reuse a `node_modules` that pnpm 12 created.
 
 ## Way A — `dsh plugin add` from git (recommended)
 
