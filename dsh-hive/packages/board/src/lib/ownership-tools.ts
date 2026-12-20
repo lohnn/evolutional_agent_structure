@@ -169,12 +169,12 @@ export function makeOwnershipTools(deps: OwnershipToolDeps): {
     name: "hive_board_assign",
     description:
       "Stamp a NAMED peer session as the owner of a work item — bind-on-behalf for the dispatcher/Helmsman (put the bosun you just spawned on its item at spawn time). " +
-      'The target session id is passed explicitly (accepts "session-<uuid>" or bare "<uuid>" registry shorthand; normalized to the full session- spelling the runtime uses); the CALLING session is recorded on the item\'s append-only transition as the actor (by = hive_board_assign:<caller>). ' +
+      'The target session id is passed explicitly (accepts "session-<uuid>", "peer-<uuid>", or registry shorthand "<uuid>" / "peer/<uuid>"; peer ids keep their runtime spelling, bare ids gain session-); the CALLING session is recorded on the item\'s append-only transition as the actor (by = hive_board_assign:<caller>). ' +
       "Same invariants as bind, enforced on the TARGET: the item must be un-owned, the target session must not own another item (session⟷item is strictly 1:1), the target must not be tombstoned in released_sessions[] — and the caller must be top-level (delegated sessions cannot stamp ownership). " +
       "Never assign the Helmsman itself: Helmsman manages work items — assign a bosun as owner.",
     parameters: {
       id: reqStr("Work item id, e.g. WI-007"),
-      sessionId: reqStr('The peer session to stamp as owner — "session-<uuid>" or bare "<uuid>" registry shorthand.'),
+      sessionId: reqStr('The peer session to stamp as owner — "session-<uuid>", "peer-<uuid>", or "<uuid>" / "peer/<uuid>" registry shorthand.'),
     },
     output: TEXT_OUT,
     async execute(args, exec) {
