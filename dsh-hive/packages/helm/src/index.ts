@@ -73,15 +73,19 @@ interface ModelRoute {
   reasoningEffort?: string
 }
 
+// Route defaults: both role classes ride DeepSeek V4.1 Flash on the
+// berget provider; the coordinator (bosun) tier keeps the higher reasoning
+// effort than the worker (hands) tier. Explicit per-child model /
+// reasoningEffort overrides still win in helm_dispatch below.
 const DEFAULT_COORDINATOR_ROUTE: ModelRoute = {
   provider: "berget",
-  model: "zai-org/GLM-5.3-Flash",
+  model: "deepseek-ai/DeepSeek-V4.1-Flash-1214",
   reasoningEffort: "medium",
 }
 
 const DEFAULT_WORKER_ROUTE: ModelRoute = {
   provider: "berget",
-  model: "zai-org/GLM-5.3-Flash",
+  model: "deepseek-ai/DeepSeek-V4.1-Flash-1214",
   reasoningEffort: "low",
 }
 

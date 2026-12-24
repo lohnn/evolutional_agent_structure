@@ -171,6 +171,73 @@ test("explicit per-child model overrides the role-derived route; reasoningEffort
   dispose()
 })
 
+// ── Default model routes: deepseek V4.1 flash ──────────────────────────────
+
+/** The default model for both role classes (bosun medium, hands low). */
+const DEEPSEEK_FLASH = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
+
+test("default routes: a Helmsman's helm_dispatch bosuns get deepseek V4.1 flash/berget/medium", async () => {
+  const captured = []
+  const { byName, dispose } = collectTools(baseCtx({
+    subagents: makeSubagents(captured),
+    agentPresets: makePresets({ callerPreset: "helmsman" }),
+  }))
+  await byName.helm_dispatch.execute({ intent: "bosun default route" }, exec(HELM_SESSION))
+  assert.strictEqual(captured[0].agentPreset, "bosun")
+  assert.deepStrictEqual(captured[0].agentOptions, {
+    provider: "berget",
+    model: DEEPSEEK_FLASH,
+    reasoningEffort: "medium",
+  })
+  dispose()
+})
+
+test("default routes: a bosun's helm_dispatch hands get the deepseek worker route (low)", async () => {
+  const captured = []
+  const { byName, dispose } = collectTools(baseCtx({
+    subagents: makeSubagents(captured),
+    agentPresets: makePresets({ callerPreset: "bosun" }),
+  }))
+  await byName.helm_dispatch.execute({ intent: "hands default route" }, exec("sess-bosun"))
+  assert.strictEqual(captured[0].agentPreset, "hands")
+  assert.deepStrictEqual(captured[0].agentOptions, {
+    provider: "berget",
+    model: DEEPSEEK_FLASH,
+    reasoningEffort: "low",
+  })
+  dispose()
+})
+
+test("override precedence: explicit model and reasoningEffort both beat the deepseek defaults; partial overrides keep the remaining default", async () => {
+  const captured = []
+  const { byName, dispose } = collectTools(baseCtx({ subagents: makeSubagents(captured) }))
+  await byName.helm_dispatch.execute(
+    { intent: "overrides", coordinators: JSON.stringify([
+      { taskBrief: "full model+effort", role: "hands", model: "berget/zai-org/GLM-5.3-Flash", reasoningEffort: "high" },
+      { taskBrief: "model only", role: "bosun", model: "berget/zai-org/GLM-5.3-Flash" },
+      { taskBrief: "effort only", role: "hands", reasoningEffort: "medium" },
+    ]) },
+    exec(HELM_SESSION),
+  )
+  // model replaces provider+model (and effort only when given); no effort → none injected.
+  assert.deepStrictEqual(captured[0].agentOptions, {
+    provider: "berget",
+    model: "zai-org/GLM-5.3-Flash",
+    reasoningEffort: "high",
+  })
+  assert.deepStrictEqual(captured[1].agentOptions, {
+    provider: "berget",
+    model: "zai-org/GLM-5.3-Flash",
+  })
+  // effort-only keeps the DeepSeek default provider+model, swaps only effort.
+  assert.deepStrictEqual(captured[2].agentOptions, {
+    provider: "berget",
+    model: DEEPSEEK_FLASH,
+    reasoningEffort: "medium",
+  })
+  dispose()
+})
+
 // ── Caller-target policy denials (zero starts) ──────────────────────────────
 
 test("denials: helmsman→hands / bosun→bosun / hands→anything all refuse with zero starts", async () => {
