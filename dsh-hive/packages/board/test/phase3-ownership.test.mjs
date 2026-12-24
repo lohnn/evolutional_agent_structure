@@ -172,6 +172,37 @@ test("p3: the legacy helm-coordinator header alias binds as bosun (one-release a
 
 // ── 2. hive_board_assign ─────────────────────────────────────────────────────
 
+test("p3: a manually assigned peer can respec and close its own item", async () => {
+  const def = tool("hive_board_assign")
+  const peerID = "peer-90705545-bb5b-4921-aa80-955446f52aae"
+  const peer = execFor(peerID, { preset: "bosun" })
+  const item = (await createIdea(FIX, { title: "P3 peer assign authorization probe", body: "initial peer spec" })).item
+  const out = await def.execute({ id: item.id, sessionId: peerID }, execFor("session-c5504d72-40db-4722-8dcb-79e444c3a06f", { preset: "helmsman" }))
+  assert.ok(out.startsWith("Assigned WI-"), out)
+  assert.equal(readItem(FIX, item.id).owner_session, peerID)
+  const respec = await tool("hive_board_respec").execute({ id: item.id, body: "revised by the owning peer" }, peer)
+  assert.ok(respec.startsWith("Revised"), respec)
+  assert.equal(readItem(FIX, item.id).body, "revised by the owning peer")
+  const closed = await tool("hive_board_close").execute({ id: item.id, reason: "peer owner authorization verified" }, peer)
+  assert.ok(closed.startsWith(`✓ closed ${item.id}`), closed)
+  assert.equal(readItem(FIX, item.id).status, "done")
+  check("p3.assign.peer-owner-roundtrip", true, "a real peer-<uuid> assignment preserves owner respec and close")
+})
+
+test("p3: peer shorthand and legacy coordinator assignment keep their identities", async () => {
+  const def = tool("hive_board_assign")
+  const peerUUID = "0f3f1c66-1111-4222-8333-444455556666"
+  const peerItem = (await createIdea(FIX, { title: "P3 peer shorthand probe", body: "peer shorthand" })).item
+  const out = await def.execute({ id: peerItem.id, sessionId: `peer/${peerUUID}` }, execFor("ses_helm_peer", { preset: "helmsman" }))
+  assert.ok(out.startsWith("Assigned WI-"), out)
+  assert.equal(readItem(FIX, peerItem.id).owner_session, `peer-${peerUUID}`)
+  const legacyItem = (await createIdea(FIX, { title: "P3 legacy coordinator id probe", body: "legacy id" })).item
+  const legacy = await def.execute({ id: legacyItem.id, sessionId: "ses_coord" }, execFor("ses_helm_peer", { preset: "helmsman" }))
+  assert.ok(legacy.startsWith("Assigned WI-"), legacy)
+  assert.equal(readItem(FIX, legacyItem.id).owner_session, "session-ses_coord")
+  check("p3.assign.peer-shorthand-and-legacy", true, "peer/<uuid> becomes peer-<uuid>; legacy bare ids retain session- normalization")
+})
+
 test("p3: assign happy path — Helmsman stamps a bare peer session id; owner evidence + actor audit landed", async () => {
   const def = tool("hive_board_assign")
   const item = (await createIdea(FIX, { title: "P3 assign happy probe", body: "to hand off" })).item
@@ -216,7 +247,7 @@ test("p3: assign invariant violations — owned item, target 1:1, tombstone, bad
   const cOut = await def.execute({ id: seedC.id, sessionId: "session-tomb" }, execFor("ses_helm_peer", { preset: "helmsman" }))
   assert.match(cOut, /Refused \(SESSION_RELEASED\):/)
   // (d) bad id shapes
-  for (const bad of ["", "   ", "not a session id", "bad/uniform"]) {
+  for (const bad of ["", "   ", "not a session id", "bad/uniform", "peer/", "peer//90705545-bb5b-4921-aa80-955446f52aae", "peer/session-90705545-bb5b-4921-aa80-955446f52aae"]) {
     const d = await def.execute({ id: fresh.id, sessionId: bad }, execFor("ses_helm_peer", { preset: "helmsman" }))
     assert.match(String(d), /Refused \(BAD_SESSION_ID\):/, `bad id ${JSON.stringify(bad)} refused`)
   }

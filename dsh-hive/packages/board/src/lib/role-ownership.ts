@@ -104,30 +104,44 @@ export function ownershipEligibility(
 // ── Assign (bind-on-behalf) input hygiene ────────────────────────────────────
 
 /**
- * Session ids arrive in several shapes (the same bareId join the ledgers and
- * lib/session-item.ts already resolve): full "session-<uuid>", bare
- * "<uuid>", and registry shorthand. Ownership stamps everywhere else on the
- * board carry the full "session-…" spelling (bind resolves it from the
- * runtime), so assign normalizes the same way: a bare id gains the
- * "session-" prefix, a full id passes through, anything that is not a bare
- * token (letters, digits, dot, dash, underscore) is refused rather than
- * guessed at. A session id with whitespace/odd punctuation is never intended
- * input — refusing keeps owner_session a value the session-item join and the
- * crew roster can match byte-for-byte.
+ * Top-level peer sessions have the distinct runtime id "peer-<uuid>"; unlike
+ * bare registry shorthand (which gains "session-" for legacy compatibility),
+ * they must NEVER gain a second prefix. The peer registry's "peer/<uuid>"
+ * address is accepted as explicit shorthand and normalized to the same id.
+ * Empty, whitespace/odd-punctuation, and ambiguous peer prefixes are refused
+ * rather than guessed at, so owner_session matches resolveCaller byte-for-byte.
  */
 export function normalizeAssignSessionId(raw: string): { ok: true; sessionID: string } | { ok: false; detail: string } {
   const trimmed = raw.trim()
   if (trimmed === "") {
     return { ok: false, detail: "sessionId is required — assign stamps a named peer session as owner; it cannot be empty." }
   }
-  if (!/^[A-Za-z0-9._-]+$/.test(trimmed)) {
+  if (!/^[A-Za-z0-9._/-]+$/.test(trimmed)) {
     return {
       ok: false,
       detail:
         `sessionId must be a bare token (letters, digits, dot, dash, underscore) — got ${JSON.stringify(
           trimmed.slice(0, 60),
-        )}. Pass the peer session id as the runtime spells it ("session-<uuid>") or registry shorthand ("<uuid>").`,
+        )}. Pass a session id ("session-<uuid>"), a peer id ("peer-<uuid>"), or registry shorthand ("<uuid>" / "peer/<uuid>").`,
     }
   }
-  return { ok: true, sessionID: trimmed.startsWith("session-") ? trimmed : `session-${trimmed}` }
+  const peerAddress = /^peer\/([A-Za-z0-9._-]+)$/.exec(trimmed)
+  if (peerAddress) {
+    const peerID = `peer-${peerAddress[1]}`
+    // Do not turn explicit peer/session-prefixed input into a double prefix.
+    if (/^(?:peer|session)-/.test(peerID.slice("peer-".length))) {
+      return { ok: false, detail: `sessionId is ambiguous — use the exact top-level peer id ("peer-<uuid>"), not ${JSON.stringify(trimmed)}.` }
+    }
+    return { ok: true, sessionID: peerID }
+  }
+  if (trimmed.startsWith("peer-") || trimmed.startsWith("session-")) {
+    return { ok: true, sessionID: trimmed }
+  }
+  if (trimmed.includes("/")) {
+    return {
+      ok: false,
+      detail: `sessionId is ambiguous — use a full session/peer id or the explicit "peer/<uuid>" shorthand, not ${JSON.stringify(trimmed.slice(0, 60))}.`,
+    }
+  }
+  return { ok: true, sessionID: `session-${trimmed}` }
 }

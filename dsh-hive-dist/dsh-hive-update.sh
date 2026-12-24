@@ -516,10 +516,10 @@ NODE
 # pnpm 10.x or >=12.0 only.
 KIT_TARBALLS=(
   hive-dsh-agents-0.0.12.tgz
-  hive-dsh-board-0.1.20.tgz
+  hive-dsh-board-0.1.21.tgz
   hive-dsh-dream-archive-0.0.7.tgz
   hive-dsh-evolution-0.0.19.tgz
-  hive-dsh-helm-0.0.10.tgz
+  hive-dsh-helm-0.0.11.tgz
   hive-dsh-hivemind-0.0.8.tgz
   hive-dsh-painpoints-0.0.8.tgz
   hive-dsh-tools-0.0.10.tgz
@@ -588,10 +588,10 @@ if [ "$HAS_KIT_TARBALLS" = "1" ] && [ "${DSH_HIVE_GIT_MODE:-0}" != "1" ]; then
   # rel-spec anchoring against the caller cwd is bypassed by the cd.
   SPECS=(
     file:./hive-dsh-agents-0.0.12.tgz
-    file:./hive-dsh-board-0.1.20.tgz
+    file:./hive-dsh-board-0.1.21.tgz
     file:./hive-dsh-dream-archive-0.0.7.tgz
     file:./hive-dsh-evolution-0.0.19.tgz
-    file:./hive-dsh-helm-0.0.10.tgz
+    file:./hive-dsh-helm-0.0.11.tgz
     file:./hive-dsh-hivemind-0.0.8.tgz
     file:./hive-dsh-painpoints-0.0.8.tgz
     file:./hive-dsh-tools-0.0.10.tgz
