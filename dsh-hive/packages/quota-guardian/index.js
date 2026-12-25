@@ -5,9 +5,16 @@
  *
  * Own-layer plugin (no upstream DSH edits). It:
  *   1. observes quota-family model failures through the public
- *      `agent/request-error` waterfall (delegating next() unchanged) and
- *      `session/event` turn/end errors (the terminal failure the harness
- *      records when no retry owner remains);
+ *      `agent/request-error` waterfall and `session/event` turn/end errors
+ *      (the terminal failure the harness records when no retry owner
+ *      remains); for quota-family failures while the breaker is open it
+ *      suppresses the native retry decision (the poller owns recovery) and
+ *      leaves ordinary non-quota retry behaviour untouched;
+ *   1b. gates automated HELM dispatch/capability/scheduler tool calls through
+ *      the public `tools/pre-execute` waterfall while the breaker is open:
+ *      the call is queued as a work pointer and denied with a "queued" reason,
+ *      so blocked work never spends a 429 per session; user controls, board,
+ *      mail, timeline and inspection tools stay live;
  *   2. opens a per-account/provider breaker, marks the windows that must
  *      clear before automated work resumes (daily/weekly/monthly tracked
  *      independently), and enqueues a durable pointer for the affected
@@ -16,9 +23,17 @@
  *      no refresh writing) on an adaptive schedule (5 min while waiting,
  *      exponential + jitter toward 15–30 min, an immediate check at a
  *      predicted reset, manual Check now);
- *   4. recovers through a single-flight canary and then a gradual release of
- *      the existing sessions exactly once, via ctx.agents.resume() for cold
- *      sessions or the live agent's followup() for still-live ones;
+ *   4. recovers through a single-flight canary — the FIRST existing queued
+ *      session — and then a gradual release of the existing sessions exactly
+ *      once, via ctx.agents.resume() for cold sessions or the live agent's
+ *      followup() for still-live ones. The continuation tells the session to
+ *      inspect its saved state and avoid repeating completed side effects.
+ *      A canary failure classified quota re-blocks and backs off; other
+ *      failures go to normal failure handling. A durable inflight lease makes
+ *      the claim safe across processes;
+ *   4b. polls as a single leader per account across processes (a 2-minute
+ *      lease in the shared state file; non-leaders start no poll), while
+ *      queue/resume stays local to the owning process;
  *   5. exposes a sanitized status surface:
  *        GET  /api/quota-guardian/status
  *        POST /api/quota-guardian/check     (manual Check now)
@@ -35,6 +50,7 @@ import { readFile, writeFile, mkdir, unlink, stat } from 'node:fs/promises';
 import { openSync, writeSync, closeSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
+import { randomUUID } from 'node:crypto';
 import {
   WINDOWS,
   createState,
@@ -51,9 +67,13 @@ import {
   canRelease,
   publicStatus,
   nextCheckDelayMs,
-  earliestResetAt,
+  soonestBlockedReset,
+  windowHintFromError,
+  acquireLeader,
+  releaseLeader,
+  LEADER_LEASE_MS,
 } from './core.js';
-import { fetchBudgets, sanitizeErrorForLog } from './budgets.js';
+import { fetchBudgets, sanitizeErrorForLog, sanitizeBudgets } from './budgets.js';
 
 export const name = 'dsh-quota-guardian';
 export const inject = { optional: ['agents', 'sessions', 'credentials', 'webServer', 'bergetAuth'] };
@@ -65,7 +85,29 @@ const CHECK_ROUTE = '/api/quota-guardian/check';
 
 const CONTINUATION_TEXT =
   'Quota is available again. The previous attempt stopped because the model provider reported a quota/rate-limit error. ' +
-  'Review the conversation, check the outcome of any interrupted work before repeating it, and continue from where you stopped.';
+  'Inspect your saved state and the conversation: check the outcome of any interrupted or completed work before repeating it ' +
+  '(do not repeat completed side effects such as file writes, commits, sends, or external calls), ' +
+  'and continue from where you stopped. If an action appears to have already succeeded, verify it before acting again.';
+
+// Tools that dispatch automated model work and are gated pre-flight while
+// blocked (capacity scheduled, no 429 spent per session). User controls,
+// memory, board, mail, and inspection stay live.
+const GATED_TOOLS = new Set([
+  'helm_dispatch',
+  'subagent', 'subagent_spawn', 'subagent_fork', 'subagent_start',
+  'spawn_agent', 'agent_spawn', 'dispatch', 'capability_dispatch',
+  // Scheduler tools that start automated work now. schedule_list / schedule_view
+  // / schedule_edit remain live (user control / inspection).
+  'schedule_run',
+]);
+
+// One lease identity per plugin INSTANCE (a process can compose the plugin twice;
+// two instances in the same process must not both lead).
+let instanceCounter = 0;
+function makeInstanceId() {
+  instanceCounter += 1;
+  return `${process.pid}-${instanceCounter}-${randomUUID().slice(0, 8)}`;
+}
 
 const messageOf = (e) => sanitizeErrorForLog(String((e && e.message) || e));
 
@@ -101,7 +143,7 @@ async function withStateLock(path, op, fn) {
   const lockFile = `${path}.lock`;
   const deadline = Date.now() + LOCK_DEADLINE_MS;
   for (;;) {
-    const own = { pid: process.pid, at: Date.now(), op };
+    const own = { pid: process.pid, at: Date.now(), op, nonce: randomUUID().slice(0, 12) };
     let fd;
     try {
       fd = openSync(lockFile, 'wx');
@@ -111,7 +153,7 @@ async function withStateLock(path, op, fn) {
       } finally {
         try {
           const holder = JSON.parse(await readFile(lockFile, 'utf8'));
-          if (holder && holder.pid === own.pid && holder.op === op) {
+          if (holder && holder.nonce === own.nonce) {
             try { await unlink(lockFile); } catch {}
           }
         } catch {}
@@ -134,6 +176,7 @@ async function withStateLock(path, op, fn) {
 
 export function apply(ctx) {
   const log = ctx.logger ?? console;
+  const INSTANCE_ID = makeInstanceId();
   const state = createState(Date.now());
   let loaded = false;
   let stopped = false;
@@ -141,6 +184,16 @@ export function apply(ctx) {
   let pollInFlight = null;      // single-flight promise for a status check
   let releaseInFlight = false;
   let lastPollJitter = 0.5;
+  // Keys whose durable inflight lease THIS process settled (done/failed). A
+  // merge must not resurrect that lease from the shared file.
+  const settledInflightKeys = new Set();
+
+  // ── pre-flight tool gate (public tools/pre-execute waterfall) ──────────────
+  const offPreExecute = ctx.on?.('tools/pre-execute', async (exec, next) => {
+    const decision = await gateToolExecution(exec);
+    if (decision.kind === 'deny') return decision;
+    return next();
+  });
 
   // ── state persistence ──────────────────────────────────────────────────────
 
@@ -198,6 +251,40 @@ export function apply(ctx) {
     merged.pollBackoffLevel = Math.max(disk.pollBackoffLevel ?? 0, mine.pollBackoffLevel ?? 0);
     merged.status = mine.status && mine.status.observedAt >= (disk.status?.observedAt ?? 0) ? mine.status : disk.status;
     merged.provider = mine.provider || disk.provider;
+    // model constraints: union, newest clear wins (a clear seen after the
+    // latest block clears the constraint)
+    const models = { ...(disk.modelConstraints || {}) };
+    for (const [m, mineMc] of Object.entries(mine.modelConstraints || {})) {
+      const diskMc = models[m];
+      if (!diskMc) { models[m] = mineMc; continue; }
+      const cleared = Math.max(mineMc.lastResetSeenAt ?? 0, diskMc.lastResetSeenAt ?? 0);
+      const blockedAt = Math.max(mineMc.blockedAt ?? 0, diskMc.blockedAt ?? 0);
+      models[m] = {
+        ...diskMc,
+        ...mineMc,
+        blocked: cleared > 0 && cleared >= blockedAt ? false : (mineMc.blocked === true || diskMc.blocked === true),
+        lastResetSeenAt: cleared || null,
+      };
+    }
+    merged.modelConstraints = models;
+    // inflight: mine is the in-progress in-memory view. A null `mine.inflight`
+    // after a settled claim is a DELIBERATE release: only keep disk.inflight
+    // when it is a different, newer, still-live lease (another process claimed
+    // after our load), never when it is the lease we just released.
+    if (mine.inflight === null && disk.inflight) {
+      const diskLive = typeof disk.inflight.expiresAt === 'number' && disk.inflight.expiresAt > Date.now();
+      merged.inflight = diskLive && !settledInflightKeys.has(disk.inflight.key) ? disk.inflight : null;
+    } else if (disk.inflight && mine.inflight) {
+      merged.inflight = (mine.inflight.claimedAt ?? 0) >= (disk.inflight.claimedAt ?? 0) ? mine.inflight : disk.inflight;
+    } else {
+      merged.inflight = mine.inflight ?? disk.inflight ?? null;
+    }
+    // leader: the newest lease expiry wins
+    if (disk.leader && mine.leader) {
+      merged.leader = (mine.leader.expiresAt ?? 0) >= (disk.leader.expiresAt ?? 0) ? mine.leader : disk.leader;
+    } else {
+      merged.leader = mine.leader ?? disk.leader ?? null;
+    }
     merged.updatedAt = Date.now();
     return merged;
   }
@@ -222,7 +309,7 @@ export function apply(ctx) {
     state.updatedAt = Date.now();
     saveChain = saveChain.then(() => withStateLock(STATE_FILE(), 'save', async () => {
       const disk = await readJson(STATE_FILE());
-      if (disk && (disk.updatedAt ?? 0) > (loadedAt ?? 0)) {
+      if (disk && (disk.updatedAt ?? 0) >= (loadedAt ?? 0)) {
         const merged = mergeState(normalizeState(disk, Date.now()), state);
         Object.assign(state, merged);
         loadedAt = Date.now();
@@ -291,6 +378,29 @@ export function apply(ctx) {
     return pollInFlight;
   }
 
+  /** Cross-process single-leader polling: take/renew the account lease in the
+   *  shared state file under the state lock. Returns true when this process
+   *  may poll. Non-leaders never hit the status endpoint; they re-check the
+   *  lease periodically and when the leader's lease expires. */
+  async function tryBecomeLeader() {
+    await load();
+    const result = await withStateLock(STATE_FILE(), 'leader', async () => {
+      const disk = normalizeState(await readJson(STATE_FILE()), Date.now());
+      const decision = acquireLeader(disk, INSTANCE_ID, Date.now(), LEADER_LEASE_MS);
+      disk.updatedAt = Date.now();
+      await writeJsonAtomic(STATE_FILE(), disk);
+      // keep our in-memory copy in sync with the shared facts
+      state.leader = disk.leader;
+      return decision.leader === true;
+    });
+    return result;
+  }
+
+  /** The leader is the only process that polls. A non-leader with a block in
+   *  force waits for the lease to lapse (leader crash) and takes it over in
+   *  roughly this interval; it never duplicates a poll. */
+  const LEADER_RETRY_MS = 20_000;
+
   function schedulePoll() {
     if (stopped) return;
     if (pollTimer) clearTimeout(pollTimer);
@@ -298,12 +408,20 @@ export function apply(ctx) {
     if (!state.blocked) return;
     const now = Date.now();
     let due = state.nextCheckAt;
-    if (due === null || due === undefined) due = now + nextCheckDelayMs({ level: 0, resetAt: earliestResetAt(state), now, jitter: () => lastPollJitter });
+    if (due === null || due === undefined) due = now + nextCheckDelayMs({ level: 0, resetAt: soonestBlockedReset(state, now), now, jitter: () => lastPollJitter });
     const delay = Math.max(0, due - now);
     pollTimer = setTimeout(async () => {
       pollTimer = null;
       try {
         lastPollJitter = Math.random();
+        const leader = await tryBecomeLeader();
+        if (!leader) {
+          // Another process owns the poll for this account. Re-check the
+          // lease later; never hit the endpoint from here.
+          pollTimer = setTimeout(() => { pollTimer = null; schedulePoll(); }, LEADER_RETRY_MS);
+          pollTimer.unref?.();
+          return;
+        }
         await checkStatus();
         await attemptRelease();
       } catch (e) {
@@ -317,17 +435,30 @@ export function apply(ctx) {
 
   async function onQuotaFailure(payload) {
     await load();
-    const { failure, provider, sessionId, windowHint } = payload;
+    const { failure, provider, sessionId, windowHint, model, turn, step } = payload;
     const cat = classifyFailure(failure);
     if (cat.kind !== 'quota') return false;
     const now = Date.now();
     const opened = !state.blocked;
+    const hint = windowHint ?? windowHintFromError(failure);
     applyFailure(state, failure, now, {
-      windowHint: windowHint ?? null,
+      windowHint: hint ?? null,
+      model: model ?? null,
       jitter: () => lastPollJitter,
     });
     if (provider) state.provider = provider;
-    if (sessionId) enqueueResume(state, { sessionId, provider, errorCategory: cat.category }, now);
+    if (sessionId) {
+      enqueueResume(state, {
+        sessionId,
+        provider,
+        errorCategory: cat.category,
+        turn: typeof turn === 'number' ? turn : null,
+        step: typeof step === 'number' ? step : null,
+        model: model ?? null,
+        workRef: typeof payload.workRef === 'string' ? payload.workRef : null,
+        idempotencyKey: typeof payload.idempotencyKey === 'string' ? payload.idempotencyKey : null,
+      }, now);
+    }
     await save();
     if (opened || pollTimer === null) {
       if (opened) {
@@ -343,27 +474,104 @@ export function apply(ctx) {
     return true;
   }
 
+  // ── pre-flight gate (automated HELM work) ──────────────────────────────────
+  // While the breaker is open, a dispatch/capability/scheduler call is queued
+  // as a WORK POINTER (no prompt payload) instead of starting and spending a
+  // 429 per session. User controls, memory, board, mail and inspection tools
+  // are not gated.
+
+  const gateQueue = []; // in-memory pending gate intents (durable mirror in state.gateIntents is not needed: work is queued in the caller's intent)
+  async function gateToolExecution(exec) {
+    try {
+      const toolName = exec && typeof exec.name === 'string' ? exec.name : '';
+      if (!GATED_TOOLS.has(toolName)) return { kind: 'allow' };
+      await load();
+      if (!state.blocked) return { kind: 'allow' };
+      const agent = exec && exec.agent;
+      const sessionId = agent && (agent.session?.id ?? agent.id) ? String(agent.session?.id ?? agent.id) : null;
+      const args = exec && exec.arguments && typeof exec.arguments === 'object' ? exec.arguments : {};
+      const workRef = typeof args.intent === 'string' ? `tool:${toolName}:${args.intent.slice(0, 80)}` : `tool:${toolName}`;
+      const now = Date.now();
+      if (sessionId) {
+        enqueueResume(state, {
+          sessionId, workRef, provider: state.provider, errorCategory: 'quota-gated',
+          idempotencyKey: `gate:${toolName}:${workRef}`,
+        }, now);
+        await save();
+      }
+      // The gate is capacity scheduling, not a refusal: we record the intent
+      // and deny the dispatch with a structured "queued" reason so the model
+      // knows the work will resume when quota clears.
+      const blockedWindows = WINDOWS.filter((w) => state.windows[w].blocked);
+      const reason =
+        `quota-guardian: automated work is paused while quota windows are blocked (${blockedWindows.join(', ') || 'model constraint'}); ` +
+        'this dispatch was queued and will resume automatically once quota allows (check GET /api/quota-guardian/status).';
+      gateQueue.push({ sessionId, workRef, toolName, at: now });
+      log.info?.('[dsh-quota-guardian] pre-flight gate queued %s for %s', toolName, sessionId ?? 'unknown-session');
+      return { kind: 'deny', reason };
+    } catch (e) {
+      log.warn?.('[dsh-quota-guardian] pre-flight gate failed: %s', messageOf(e));
+      return { kind: 'allow' }; // fail-open for the gate itself: never break tools on our error
+    }
+  }
+
+  // ── native retry suppression for quota codes while the breaker is open ─────
+  // Hook tools/pre-execute only gates; the retry policy seam is a static
+  // provider registration captured in PreparedLlmCall.retryPolicy. We cannot
+  // mutate a frozen policy per failure; instead the `agent/request-error`
+  // observer decides on the return channel. While the breaker is open, a
+  // RATE_LIMIT/QUOTA failure is turned terminal (return undefined after
+  // delegating next() so a later listener can still retry) UNLESS a listener
+  // explicitly retried. Implemented below in the waterfall handler.
+
   // ── session failure observers ──────────────────────────────────────────────
 
-  // 1) The public agent-loop waterfall. We never steal recovery: we observe,
-  //    classify, delegate next() unchanged so the native retry/terminal
-  //    decision is unaffected.
+  // 1) The public agent-loop waterfall. For non-quota failures we delegate
+  //    next() unchanged so ordinary retry/terminal behaviour is untouched.
+  //    For quota-family failures we classify and (when the breaker is open or
+  //    opens now) return no decision — the failure becomes terminal for this
+  //    step and the session is queued — so the native retry executor never
+  //    spends the default retry budget hammering Berget during a long block.
+  //    A later listener may still own recovery: we ask next() first and only
+  //    swallow a downstream `retry` for a quota-family failure.
   const offRequestError = ctx.on?.('agent/request-error', async (payload, next) => {
+    let quotaFamily = false;
     try {
       const agent = payload && payload.agent;
       const failure = payload && payload.failure;
       const provider = payload && payload.provider;
       const sessionId = agent && agent.session && agent.session.id ? String(agent.session.id) : (agent && agent.id ? String(agent.id) : null);
-      if (sessionId && failure) {
-        // Do not block the waterfall on persistence: fire-and-forget with containment.
-        onQuotaFailure({ failure, provider, sessionId }).catch((e) => {
-          log.warn?.('[dsh-quota-guardian] request-error observer failed: %s', messageOf(e));
-        });
+      const model = payload && payload.model ? String(payload.model) : undefined;
+      if (failure) {
+        const cat = classifyFailure(failure);
+        quotaFamily = cat.kind === 'quota';
+        if (sessionId) {
+          await onQuotaFailure({
+            failure,
+            provider,
+            sessionId,
+            model,
+            turn: payload && typeof payload.turn === 'number' ? payload.turn : undefined,
+            step: payload && typeof payload.step === 'number' ? payload.step : undefined,
+          }).catch((e) => {
+            log.warn?.('[dsh-quota-guardian] request-error observer failed: %s', messageOf(e));
+          });
+        }
       }
     } catch (e) {
       log.warn?.('[dsh-quota-guardian] request-error observer threw: %s', messageOf(e));
     }
-    return next();
+    const downstream = await next();
+    if (!quotaFamily) return downstream;
+    if (downstream && downstream.kind === 'retry') {
+      // Suppress the native retry on quota-family failures while the breaker
+      // is open: the poller owns recovery. Returning undefined leaves the
+      // step terminal and the session durably queued. Non-quota failures keep
+      // whatever the retry executor decided.
+      await load();
+      if (state.blocked) return undefined;
+    }
+    return downstream;
   });
 
   // 2) The durable turn/end error — the terminal record when no retry owner
@@ -377,7 +585,9 @@ export function apply(ctx) {
       const sessionId = session && session.id ? String(session.id) : null;
       if (!sessionId) return;
       const provider = (event.data && event.data.provider) || state.provider;
-      onQuotaFailure({ failure: reason.error, provider, sessionId }).catch((e) => {
+      const model = (event.data && event.data.model) || null;
+      const turn = event.data && typeof event.data.turn === 'number' ? event.data.turn : undefined;
+      onQuotaFailure({ failure: reason.error, provider, sessionId, model, turn }).catch((e) => {
         log.warn?.('[dsh-quota-guardian] session/event observer failed: %s', messageOf(e));
       });
     } catch (e) {
@@ -456,6 +666,21 @@ export function apply(ctx) {
    * first, then gradual), marking each item resuming before the call and
    * done/failed after. Never runs two releases concurrently.
    */
+  /**
+   * One release tick: gate on all windows, then release the plan (canary =
+   * first existing queued session, then gradual). Cross-process single-flight
+   * is enforced by a durable `inflight` lease claim inside the state lock (not
+   * just an in-process flag): whatever process claims the current head owns
+   * the resume, and no other process resumes until the claim settles or its
+   * lease expires.
+   *
+   * Canary failure semantics (operator ruling):
+   *   - failure classified quota-family  -> re-block the breaker (windows stay
+   *     blocked / become blocked), back off the poll, stop this tick;
+   *   - any other failure (session missing, resume API unavailable, ...) ->
+   *     normal failure handling: the row stays queued, attempts increment,
+   *     failed after 3.
+   */
   async function attemptRelease() {
     await load();
     if (releaseInFlight || stopped) return { released: [] };
@@ -463,67 +688,130 @@ export function apply(ctx) {
     try {
       const now = Date.now();
       const gate = canRelease(state, now);
-      if (!gate.ok) return { released: [], reason: gate.reason };
+      if (gate.ok === false) {
+        // A stale durable lease is reclaimable; a live one is respected.
+        if (gate.reason === 'single-flight') {
+          const live = state.inflight && state.inflight.expiresAt > now
+          if (live) return { released: [], reason: gate.reason }
+          state.inflight = null
+        } else {
+          return { released: [], reason: gate.reason }
+        }
+      }
       const plan = planRelease(state, { now, canaryBatch: 1, batch: 1 });
       if (plan.release.length === 0) return { released: [], reason: plan.reason };
       const released = [];
       for (const key of plan.release) {
-        // Cross-process single-flight: claim the row under the lock and check
-        // the durable done marker first, so two processes never both resume
-        // the same session. The claim is persisted before the resume call.
+        // Cross-process single-flight claim: take the durable inflight lease
+        // for this key inside the state lock, checking the done marker and
+        // row state on the shared file. The claim is persisted BEFORE the
+        // resume call so a crash mid-resume leaves a reclaimable lease.
         const claim = await withStateLock(STATE_FILE(), 'claim', async () => {
           const disk = normalizeState(await readJson(STATE_FILE()), Date.now());
-          if (disk.processedKeys[key] === 'done') return { skip: true };
-          const diskItem = disk.queue.find((q) => q.key === key);
-          if (!diskItem) return { skip: true };
-          if (diskItem.state === 'resuming') return { skip: true };
-          const live = state.queue.find((q) => q.key === key);
-          if (!live) return { skip: true };
-          live.state = 'resuming';
-          live.attempts = (live.attempts || 0) + 1;
-          live.updatedAt = Date.now();
-          const mergedDiskItem = disk.queue.find((q) => q.key === key);
-          if (mergedDiskItem) {
-            mergedDiskItem.state = 'resuming';
-            mergedDiskItem.attempts = (mergedDiskItem.attempts || 0) + 1;
-            mergedDiskItem.updatedAt = Date.now();
+          if (disk.processedKeys[key] === 'done') return { skip: true, reason: 'already-done' };
+          if (disk.inflight && typeof disk.inflight.key === 'string' && disk.inflight.key !== key && disk.inflight.expiresAt > Date.now()) {
+            return { skip: true, reason: 'single-flight' };
           }
-          await writeJsonAtomic(STATE_FILE(), { ...disk, queue: disk.queue, updatedAt: Date.now() });
+          const diskItem = disk.queue.find((q) => q.key === key);
+          if (!diskItem) return { skip: true, reason: 'missing-row' };
+          if (diskItem.state !== 'queued' && diskItem.state !== 'resuming') return { skip: true, reason: `state-${diskItem.state}` };
+          if (diskItem.state === 'resuming' && typeof diskItem.inflightAt === 'number' && Date.now() - diskItem.inflightAt < 120_000) {
+            return { skip: true, reason: 'single-flight' };
+          }
+          diskItem.state = 'resuming';
+          diskItem.attempts = (diskItem.attempts || 0) + 1;
+          diskItem.inflightAt = Date.now();
+          diskItem.updatedAt = Date.now();
+          disk.inflight = { key, instanceId: INSTANCE_ID, claimedAt: Date.now(), expiresAt: Date.now() + 120_000 };
+          disk.updatedAt = Date.now();
+          await writeJsonAtomic(STATE_FILE(), disk);
           return { skip: false };
         });
-        if (claim.skip) continue;
+        if (claim.skip) {
+          if (claim.reason === 'single-flight') break;
+          continue;
+        }
+        // Mirror the claim into our in-memory copy so save()/merge sees it.
         const item = state.queue.find((q) => q.key === key);
-        if (!item) continue;
+        if (!item) {
+          await releaseInflight(key);
+          continue;
+        }
+        item.state = 'resuming';
+        item.attempts = (item.attempts || 0) + 1;
+        item.inflightAt = Date.now();
+        item.updatedAt = Date.now();
+        state.inflight = { key, instanceId: INSTANCE_ID, claimedAt: Date.now(), expiresAt: Date.now() + 120_000 };
+        await save();
         let outcome;
         try {
           outcome = await resumeSession(item.sessionId);
         } catch (e) {
-          outcome = { ok: false, error: classifyResumeError(e) };
+          outcome = {
+            ok: false,
+            error: classifyResumeError(e),
+            quota: isQuotaResumeError(e),
+            retryAfterMs: e && typeof e.failure?.providerRetryAfterMs === 'number' ? e.failure.providerRetryAfterMs : null,
+          };
         }
         if (outcome.ok) {
           markResumed(state, key, Date.now());
+          state.inflight = null;
+          settledInflightKeys.add(key);
           released.push({ key, sessionId: item.sessionId, via: outcome.resumedBy });
           log.info?.('[dsh-quota-guardian] resumed session %s (via %s)', item.sessionId, outcome.resumedBy);
-        } else {
-          item.state = 'queued';
-          item.lastError = outcome.error || 'resume-error';
-          item.updatedAt = Date.now();
-          if (item.attempts >= 3) {
-            markFailed(state, key, outcome.error || 'resume-error', Date.now());
-            log.warn?.('[dsh-quota-guardian] resume failed permanently for session %s (%s)', item.sessionId, outcome.error);
-          } else {
-            log.warn?.('[dsh-quota-guardian] resume attempt %d failed for session %s (%s)', item.attempts, item.sessionId, outcome.error);
-          }
-          // A resume failure stops this tick's gradual batch; next tick retries.
           await save();
+          continue;
+        }
+        // Failure path — classify the error.
+        const failureCat = outcome.quota ? 'quota' : null;
+        if (failureCat === 'quota') {
+          // Canary (or any resume) hit a quota error again: re-block and
+          // back off. The session stays queued; the poller waits.
+          applyFailure(state, { code: 'RATE_LIMIT', status: 429, providerRetryAfterMs: outcome.retryAfterMs ?? null }, Date.now(), {
+            jitter: () => lastPollJitter,
+          });
+          item.lastError = 'resume-quota';
+          item.updatedAt = Date.now();
+          state.inflight = null;
+          settledInflightKeys.add(key);
+          await save();
+          log.warn?.('[dsh-quota-guardian] resume hit quota again (%s) — re-blocked and backlogged', item.sessionId);
           break;
         }
+        item.state = 'queued';
+        item.inflightAt = null;
+        item.lastError = outcome.error || 'resume-error';
+        item.updatedAt = Date.now();
+        if (item.attempts >= 3) {
+          markFailed(state, key, outcome.error || 'resume-error', Date.now());
+          log.warn?.('[dsh-quota-guardian] resume failed permanently for session %s (%s)', item.sessionId, outcome.error);
+        } else {
+          log.warn?.('[dsh-quota-guardian] resume attempt %d failed for session %s (%s)', item.attempts, item.sessionId, outcome.error);
+        }
+        state.inflight = null;
+        settledInflightKeys.add(key);
         await save();
+        break;
       }
       return { released, phase: plan.phase };
     } finally {
       releaseInFlight = false;
     }
+  }
+
+  /** Clear a stale/abandoned durable inflight lease for KEY (best effort). */
+  async function releaseInflight(key) {
+    try {
+      await withStateLock(STATE_FILE(), 'release', async () => {
+        const disk = normalizeState(await readJson(STATE_FILE()), Date.now());
+        if (disk.inflight && disk.inflight.key === key) {
+          disk.inflight = null;
+          disk.updatedAt = Date.now();
+          await writeJsonAtomic(STATE_FILE(), disk);
+        }
+      });
+    } catch {}
   }
 
   function classifyResumeError(e) {
@@ -533,11 +821,38 @@ export function apply(ctx) {
     return 'resume-error';
   }
 
+  /** Classify a thrown resume error as quota-family (hit limit again) too. */
+  function isQuotaResumeError(e) {
+    try {
+      const f = e && typeof e === 'object' ? e : {};
+      if (f.failure && classifyFailure(f.failure).kind === 'quota') return true;
+      if (typeof f.code === 'string' && classifyFailure({ code: f.code, status: f.status, message: f.message }).kind === 'quota') return true;
+      const m = messageOf(e);
+      if (/\b429\b/.test(m) || /rate.?limit/i.test(m) || /quota|usage.?limit|insufficient/i.test(m)) return true;
+    } catch {}
+    return false;
+  }
+
   // ── HTTP surface (sanitized) ───────────────────────────────────────────────
 
   function json(res, status, payload) {
     res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
     res.end(JSON.stringify(payload));
+  }
+
+  /** Same-origin fence for the POST Check-now route (mirrors dsh-berget-usage's
+   *  isAllowedPostOrigin): no Origin header = non-browser client; otherwise the
+   *  Origin host must equal Host or be a known-local/tailnet origin. */
+  function isAllowedPostOrigin(originHeader, hostHeader) {
+    if (!originHeader) return true;
+    let origin;
+    try { origin = new URL(originHeader); } catch { return false; }
+    const originHost = (origin.host || '').toLowerCase();
+    const host = String(hostHeader ?? '').toLowerCase();
+    if (originHost.length > 0 && originHost === host) return true;
+    if (/^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(originHost)) return true;
+    if (originHost.endsWith('.ts.net')) return true;
+    return false;
   }
 
   const webServer = ctx.get('webServer');
@@ -555,19 +870,36 @@ export function apply(ctx) {
       kind: 'exact',
       path: CHECK_ROUTE,
       handler: async (req, res) => {
+        // Same-origin fence on the state-changing route.
+        if ((req.method || 'GET').toUpperCase() !== 'POST') {
+          json(res, 405, { ok: false, reason: 'method-not-allowed' });
+          return;
+        }
+        if (!isAllowedPostOrigin(req.headers?.origin, req.headers?.host)) {
+          json(res, 403, { ok: false, reason: 'cross-origin-post' });
+          return;
+        }
         // Check now: force an immediate status poll and a release attempt.
+        // Single-leader: a non-leader still re-reads the shared state and, if
+        // it holds the lease (or the lease is free), takes it and checks;
+        // otherwise it reports state without hitting the status endpoint.
         try {
           await load();
           loaded = false; // a forced check re-reads the shared file first
           await load();
+          const leader = await tryBecomeLeader();
+          if (!leader) {
+            json(res, 200, { ok: true, checked: false, leader: false, reason: 'another-process-leads', ...publicStatus(state, Date.now()) });
+            return;
+          }
           const outcome = await checkStatus({ force: true });
           if (!state.blocked) {
             const released = await attemptRelease();
-            json(res, 200, { ok: true, checked: true, blocked: false, released: released.released || [], ...publicStatus(state, Date.now()) });
+            json(res, 200, { ok: true, checked: true, leader: true, blocked: false, released: released.released || [], ...publicStatus(state, Date.now()) });
             return;
           }
           schedulePoll();
-          json(res, 200, { ok: true, checked: true, blocked: true, cleared: outcome.cleared || [], ...publicStatus(state, Date.now()) });
+          json(res, 200, { ok: true, checked: true, leader: true, blocked: true, cleared: outcome.cleared || [], ...publicStatus(state, Date.now()) });
         } catch (e) {
           log.warn?.('[dsh-quota-guardian] check-now failed: %s', messageOf(e));
           json(res, 200, { ok: false, errorCategory: 'check-failed', ...publicStatus(state, Date.now()) });
@@ -585,10 +917,16 @@ export function apply(ctx) {
     },
     checkNow: async () => {
       await load();
+      loaded = false;
+      await load();
+      const leader = await tryBecomeLeader();
+      if (!leader) {
+        return { ok: true, checked: false, leader: false, reason: 'another-process-leads', released: [], status: publicStatus(state, Date.now()) };
+      }
       const outcome = await checkStatus({ force: true });
       const release = state.blocked ? { released: [] } : await attemptRelease();
       schedulePoll();
-      return { ...outcome, ...release, status: publicStatus(state, Date.now()) };
+      return { ...outcome, ...release, leader: true, status: publicStatus(state, Date.now()) };
     },
     /** Test/ops seam: record a quota failure as if observed at the seam. */
     recordFailure: async (failure, meta = {}) => {
@@ -639,6 +977,17 @@ export function apply(ctx) {
     pollTimer = null;
     offRequestError?.();
     offSessionEvent?.();
+    offPreExecute?.();
+    // Best-effort lease handoff: a clean shutdown lets another process lead.
+    releaseLeader(state, INSTANCE_ID).valueOf();
+    Promise.resolve().then(() => withStateLock(STATE_FILE(), 'leader-release', async () => {
+      const disk = normalizeState(await readJson(STATE_FILE()), Date.now());
+      if (disk.leader && disk.leader.instanceId === INSTANCE_ID) {
+        disk.leader = null;
+        disk.updatedAt = Date.now();
+        await writeJsonAtomic(STATE_FILE(), disk);
+      }
+    })).catch(() => {});
   });
 
   log.info?.('[dsh-quota-guardian] applied (state %s, status %s)', STATE_FILE(), STATUS_ROUTE);
@@ -654,5 +1003,10 @@ export {
   canRelease,
   publicStatus,
   nextCheckDelayMs,
+  windowHintFromError,
+  windowHasRoom,
+  acquireLeader,
+  releaseLeader,
+  LEADER_LEASE_MS,
 } from './core.js';
-export { fetchBudgets, sanitizeBudgets } from './budgets.js';
+export { fetchBudgets, sanitizeBudgets, rateLimitFacts } from './budgets.js';

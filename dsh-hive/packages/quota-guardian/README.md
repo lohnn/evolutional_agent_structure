@@ -44,6 +44,56 @@ usable: the breaker only gates the queued automatic resumes this plugin
 owns. Non-quota errors (5xx, timeouts, transport, invalid request, auth)
 are ignored.
 
+## Refinements (WI-135 acceptance)
+
+- **Pre-flight gate (`tools/pre-execute`)**: while the breaker is open,
+  automated dispatch/capability/scheduler calls (`helm_dispatch`, subagent
+  spawn/fork, `schedule_run`) are queued as work pointers and denied with a
+  `queued` reason — blocked work never spends a 429 per session. User
+  controls, board, timeline, mail, `schedule_list|view|edit` and inspection
+  tools stay live.
+- **Native retry suppression**: for quota-family failures while the breaker
+  is open, the `agent/request-error` handler suppresses a downstream `retry`
+  (the poller owns recovery), so the default five-retry budget cannot hammer
+  Berget. Non-quota retry behaviour (SERVER/TIMEOUT/TRANSPORT, …) is
+  untouched. This works on the waterfall return channel because a provider's
+  `retryPolicy` is captured/frozen at registration and cannot be mutated per
+  failure without an upstream seam.
+- **Single-leader polling**: one account lease (2 min, renewed per poll, in
+  the shared state file under the state lock) means only one process across
+  web/hive/headless polls; non-leaders never hit `/v1/seats/budgets`. Queue
+  and resume stay local to each owning process.
+- **Budgets adapter isolation**: `/v1/seats/budgets` is undocumented and
+  version-fragile — the adapter feature-detects the shape, tolerates 404 and
+  schema drift, fails conservative (`not-found` / `bad-payload` /
+  `auth` / `network`), and never treats an unknown/missing percent as
+  quota-available. Percentages at 99.5+ count as full (display rounding
+  around 100). Per-model constraints (`modelConstraints`) clear only when
+  that model reports below the ceiling in every observed window. A daily
+  reset alone never releases a still-blocked week/month.
+- **Canary**: the first existing queued session (never a new agent). The
+  continuation instructs the session to inspect saved state and avoid
+  repeating completed side effects. A quota-classified canary failure
+  re-blocks and backs off; other failures use normal failure handling (stay
+  queued, failed after 3).
+- **Queue metadata**: entries carry `sessionId`, `turn`, `step`, `workRef`,
+  `idempotencyKey`, `model`, `provider`, `errorCategory` — no prompt payload.
+  `/api/quota-guardian/check` is POST-only with a same-origin fence (the
+  status route is a plain sanitized GET).
+
+## Polling table
+
+| when | wait | note |
+|---|---|---|
+| breaker idle | no polling | timer cleared; checks only on failure, Check now, or reset pull-in |
+| first block | 5 min | level 0; catches an early manual reset |
+| still blocked | 5 min × 1.7ⁿ, cap 20 min, ±25 % jitter | band tops at 30 min |
+| backend hints a longer wait | up to 2× level delay (max 30 min) | long-window backoff |
+| predicted reset inside the next delay | reset + 2 s (floor 5 s) | from resetInSeconds / Retry-After / rate-limit reset |
+| poll failure | next level + Retry-After (60 s–30 min) | unknown is never available |
+| manual Check now | immediate | single-flight shared with the timer |
+| cross-process | one leader per account | 2 min lease; non-leaders never poll |
+
 ## Surfaces
 
 - `GET /api/quota-guardian/status` — sanitized: blocked windows (with

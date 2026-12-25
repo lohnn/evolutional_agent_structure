@@ -120,6 +120,9 @@ export function createState(now = Date.now()) {
     },
     queue: [],
     processedKeys: {},
+    modelConstraints: {},
+    inflight: null,
+    leader: null,
     createdAt: now,
     updatedAt: now,
   }
@@ -137,6 +140,9 @@ export function normalizeState(raw, now = Date.now()) {
   out.status = { ...base.status, ...(raw.status || {}) }
   out.queue = Array.isArray(raw.queue) ? raw.queue.filter((q) => q && typeof q.sessionId === 'string') : []
   out.processedKeys = raw.processedKeys && typeof raw.processedKeys === 'object' ? raw.processedKeys : {}
+  out.modelConstraints = raw.modelConstraints && typeof raw.modelConstraints === 'object' ? raw.modelConstraints : {}
+  out.inflight = raw.inflight && typeof raw.inflight === 'object' ? raw.inflight : null
+  out.leader = raw.leader && typeof raw.leader === 'object' ? raw.leader : null
   out.updatedAt = now
   return out
 }
@@ -158,7 +164,9 @@ export function applyFailure(state, failure, now = Date.now(), opts = {}) {
 
   const hint = WINDOWS.includes(opts.windowHint) ? opts.windowHint : null
   // A 429 proves at least one window is exhausted, not which one. Mark the
-  // hinted window (when a caller knows it) or every window as suspect.
+  // hinted window (when a caller knows it: the poll sees 100% before the 429)
+  // or every window as suspect. A credential/credit exhaustion blocks every
+  // window; a bare 429 blocks every window conservatively.
   const targets = hint ? [hint] : WINDOWS
   for (const w of targets) {
     const win = state.windows[w]
@@ -166,7 +174,8 @@ export function applyFailure(state, failure, now = Date.now(), opts = {}) {
       win.blocked = true
       win.blockedAt = now
       // Predicted reset: the provider's retry-after if present, else the next
-      // status poll supplies resetInSeconds.
+      // status poll supplies resetInSeconds. Unknown stays null: the poller
+      // must poll on the backoff schedule, not at an invented reset time.
       if (san.providerRetryAfterMs && san.providerRetryAfterMs > 0) {
         win.resetAt = now + san.providerRetryAfterMs
       } else if (opts.minimumResetAt) {
@@ -176,19 +185,62 @@ export function applyFailure(state, failure, now = Date.now(), opts = {}) {
       win.lastSuspectAt = now
     }
   }
-  state.blocked = true
+  // Per-model constraint: a QUOTA failure can name a model that hit its
+  // per-model daily/weekly/monthly cap (budgets.modelLimits / models maps).
+  const model = typeof opts.model === 'string' && opts.model.length > 0 ? opts.model : null
+  if (model && !state.modelConstraints) state.modelConstraints = {}
+  if (model) {
+    const mc = state.modelConstraints[model] || { blocked: false, blockedAt: null, lastSuspectAt: null }
+    mc.blocked = true
+    mc.blockedAt = mc.blockedAt ?? now
+    mc.lastSuspectAt = now
+    state.modelConstraints[model] = mc
+  }
+  // Optional single-window evidence (e.g. a QUOTA message names "daily quota"):
+  // when the caller knows the hint, only that window is opened.
+  state.blocked = state.blocked === true || targets.some((w) => state.windows[w].blocked)
   state.lastBlockAt = state.lastBlockAt ?? now
   state.lastErrorCategory = cat
   // First poll right away-ish: schedule with the waiting cadence.
   if (!wasBlocked) {
     state.pollBackoffLevel = 0
-    state.nextCheckAt = now + nextCheckDelayMs({ level: 0, resetAt: earliestResetAt(state), now, force: false, jitter: opts.jitter })
+    state.nextCheckAt = now + nextCheckDelayMs({ level: 0, resetAt: soonestBlockedReset(state, now), now, force: false, jitter: opts.jitter })
   } else if (state.nextCheckAt === null || state.nextCheckAt > now + 60_000) {
     // A fresh failure during a block should not wait for the far-off poll.
     state.nextCheckAt = Math.min(state.nextCheckAt ?? Infinity, now + 60_000)
   }
   state.updatedAt = now
   return { changed: true, opened: !wasBlocked, exitCheck: false }
+}
+
+/**
+ * Soonest FUTURE reset among blocked windows (null when unknown or past).
+ * A known reset in the past means "poll right away", not "poll at 5 min".
+ */
+export function soonestBlockedReset(state, now) {
+  let min = null
+  for (const w of WINDOWS) {
+    const win = state.windows[w]
+    if (win.blocked && typeof win.resetAt === 'number') {
+      if (win.resetAt <= now) return now
+      if (min === null || win.resetAt < min) min = win.resetAt
+    }
+  }
+  return min
+}
+
+/**
+ * Map a quota-family error to a window hint when the message text names the
+ * window explicitly ("daily quota exceeded", "weekly limit reached", ...).
+ * Text is matched, never stored.
+ */
+export function windowHintFromError(failure) {
+  const f = failure && typeof failure === 'object' ? failure : {}
+  const m = typeof f.message === 'string' ? f.message : ''
+  if (/\bdaily\b/i.test(m) && /(quota|limit|budget|exceed|exhaust|reached)/i.test(m)) return 'daily'
+  if (/\bweekly\b/i.test(m) && /(quota|limit|budget|exceed|exhaust|reached)/i.test(m)) return 'weekly'
+  if (/\bmonthly\b/i.test(m) && /(quota|limit|budget|exceed|exhaust|reached)/i.test(m)) return 'monthly'
+  return null
 }
 
 /** Earliest predicted reset across blocked windows, or null. */
@@ -213,7 +265,18 @@ export function dueResets(state, now) {
  * Apply a sanitized status snapshot from the budgets endpoint.
  * Returns which windows cleared and whether the breaker can open.
  */
-export function applyStatus(state, snapshot, now = Date.now()) {
+/** A window observation counts as room only when the number is finite and
+ * strictly below the ceiling. 99.6 rounds to 100 for display: treat >= 100 as
+ * full; an absent/null percent is UNKNOWN, never "available". */
+export function windowHasRoom(obs, ceiling = 100) {
+  if (!obs || typeof obs.usedPercent !== 'number' || !Number.isFinite(obs.usedPercent)) return false
+  // The provider reports integer percentages; at 99.5+ the displayed value
+  // rounds to 100 (full), so treat 99.5 as full too. Anything unknown stays
+  // blocked.
+  return obs.usedPercent < ceiling && Math.round(obs.usedPercent) < ceiling
+}
+
+export function applyStatus(state, snapshot, now = Date.now(), opts = {}) {
   state.lastCheckAt = now
   const prevStatus = state.status
   if (!snapshot || snapshot.ok !== true) {
@@ -227,7 +290,7 @@ export function applyStatus(state, snapshot, now = Date.now()) {
     state.pollBackoffLevel = Math.min(state.pollBackoffLevel + 1, 6)
     state.nextCheckAt = now + nextCheckDelayMs({
       level: state.pollBackoffLevel,
-      resetAt: earliestResetAt(state),
+      resetAt: soonestBlockedReset(state, now),
       now,
       force: false,
       jitter: snapshot?.jitter,
@@ -255,22 +318,44 @@ export function applyStatus(state, snapshot, now = Date.now()) {
     if (typeof obs.resetInSeconds === 'number' && obs.resetInSeconds >= 0) {
       win.resetAt = now + obs.resetInSeconds * 1000
     }
-    if (!win.blocked) {
-      if (typeof win.usedPercent === 'number' && win.usedPercent < 100) {
-        // A healthy window is not a reset observation.
-      }
-      continue
-    }
-    // A blocked window clears when the provider reports it has room again
-    // (used percent strictly under the ceiling). This is what makes an early
-    // manual reset visible on the very next status poll.
-    if (typeof obs.usedPercent === 'number' && obs.usedPercent < 100) {
+    if (!win.blocked) continue
+    // A blocked window clears when the provider reports room again (strictly
+    // under the ceiling; unknown is NOT room). This makes an early manual
+    // reset visible on the very next status poll.
+    if (windowHasRoom(obs)) {
       win.blocked = false
       win.lastResetSeenAt = now
       cleared.push(w)
     }
   }
-  state.blocked = WINDOWS.some((w) => state.windows[w].blocked)
+
+  // Per-model constraints: a model blocked by a QUOTA error clears only when
+  // the per-model observation reports it below the ceiling in EVERY observed
+  // window it appears in (the budgets payload carries a per-model percent map
+  // per period). Unknown stays blocked.
+  const modelCleared = []
+  if (state.modelConstraints && typeof state.modelConstraints === 'object') {
+    for (const model of Object.keys(state.modelConstraints)) {
+      const mc = state.modelConstraints[model]
+      if (!mc || mc.blocked !== true) continue
+      const perWindow = []
+      for (const w of WINDOWS) {
+        const map = snapshot.windows && snapshot.windows[w] && snapshot.windows[w].models
+        if (map && typeof map === 'object' && typeof map[model] === 'number') perWindow.push(map[model])
+      }
+      if (perWindow.length === 0) continue // unknown: stay blocked
+      if (perWindow.every((p) => Number.isFinite(p) && p < 100)) {
+        mc.blocked = false
+        mc.lastResetSeenAt = now
+        modelCleared.push(model)
+      }
+    }
+  }
+
+  const anyModelBlocked = state.modelConstraints
+    ? Object.values(state.modelConstraints).some((m) => m && m.blocked === true)
+    : false
+  state.blocked = WINDOWS.some((w) => state.windows[w].blocked) || anyModelBlocked
   if (!state.blocked) {
     state.pollBackoffLevel = 0
     state.nextCheckAt = null
@@ -278,19 +363,25 @@ export function applyStatus(state, snapshot, now = Date.now()) {
     state.lastErrorCategory = null
   } else {
     state.pollBackoffLevel = Math.min(state.pollBackoffLevel + 1, 6)
-    // A predicted reset is only useful when a blocked window actually has a
-    // FUTURE reset; otherwise the backoff level drives the next check.
-    const soonestFutureReset = earliestResetAt(state) !== null && earliestResetAt(state) > now ? earliestResetAt(state) : null
+    const rlReset = snapshot.rateLimit && typeof snapshot.rateLimit.resetInSeconds === 'number'
+      ? snapshot.rateLimit.resetInSeconds * 1000
+      : null
     state.nextCheckAt = now + nextCheckDelayMs({
       level: state.pollBackoffLevel,
-      resetAt: soonestFutureReset,
+      resetAt: soonestBlockedReset(state, now),
       now,
       force: false,
       jitter: snapshot.jitter,
+      retryAfterMs: rlReset,
     })
   }
   state.updatedAt = now
-  return { cleared, stillBlocked: WINDOWS.filter((w) => state.windows[w].blocked), ok: true }
+  return {
+    cleared,
+    modelCleared,
+    stillBlocked: WINDOWS.filter((w) => state.windows[w].blocked),
+    ok: true,
+  }
 }
 
 /**
@@ -303,7 +394,10 @@ export function applyStatus(state, snapshot, now = Date.now()) {
  *    than the computed delay, the check fires right at (or just after) the reset
  *  - idle (breaker open): 30 min
  */
-export function nextCheckDelayMs({ level = 0, resetAt = null, now = Date.now(), force = false, jitter = Math.random }) {
+export function nextCheckDelayMs({
+  level = 0, resetAt = null, now = Date.now(), force = false, jitter = Math.random,
+  retryAfterMs = null, hintWaitMs = null,
+}) {
   if (force) return 0
   const base = 5 * 60_000
   const cap = 20 * 60_000
@@ -313,6 +407,22 @@ export function nextCheckDelayMs({ level = 0, resetAt = null, now = Date.now(), 
     if (typeof j === 'number' && j >= 0 && j <= 1) {
       delay = delay * (0.75 + 0.5 * j)
     }
+  }
+  // A backend that explicitly asks for a longer wait than our level schedule
+  // moves us to the next level (towards the 15-30 min band).
+  let waitCap = 30 * 60_000
+  if (typeof hintWaitMs === 'number' && hintWaitMs > delay) {
+    delay = Math.min(hintWaitMs, cap)
+  }
+  if (typeof hintWaitMs === 'number' && hintWaitMs > 60 * 60_000) {
+    // Long-window hints (weekly/monthly resets are not 1h waits): back off to
+    // the top of the band and keep polling from there.
+    delay = cap * 1.5
+  }
+  if (typeof retryAfterMs === 'number' && retryAfterMs > 0) {
+    // The backend (429 on the status endpoint or a reset header) names its own
+    // wait: honor it, clamped to the 15-30 min band and never below 60 s.
+    delay = Math.min(Math.max(retryAfterMs, 60_000), 30 * 60_000)
   }
   delay = Math.min(Math.max(delay, 60_000), 30 * 60_000)
   if (typeof resetAt === 'number' && resetAt > now) {
@@ -368,13 +478,20 @@ export function enqueueResume(state, input, now = Date.now()) {
     key,
     sessionId,
     workRef,
+    turn: typeof input.turn === 'number' ? input.turn : null,
+    step: typeof input.step === 'number' ? input.step : null,
+    idempotencyKey: typeof input.idempotencyKey === 'string' && input.idempotencyKey
+      ? input.idempotencyKey
+      : key,
     provider,
     errorCategory,
+    model: typeof input.model === 'string' && input.model ? input.model : null,
     state: 'queued',
     enqueuedAt: now,
     updatedAt: now,
     attempts: 0,
     lastError: null,
+    inflightAt: null,
   }
   state.queue.push(item)
   state.updatedAt = now
@@ -423,6 +540,13 @@ export function markFailed(state, key, errorCategory, now = Date.now()) {
  */
 export function canRelease(state, now = Date.now(), { statusFreshMs = 2 * 15 * 60_000 } = {}) {
   if (state.blocked) return { ok: false, reason: 'windows-blocked' }
+  if (state.inflight && typeof state.inflight.key === 'string') {
+    // A cross-process release is in flight (lease-protected). Only its owner
+    // may continue; nobody else releases on this tick.
+    if (!state.inflight.expiresAt || state.inflight.expiresAt > now) {
+      return { ok: false, reason: 'single-flight' }
+    }
+  }
   if (state.queue.length === 0) return { ok: false, reason: 'empty-queue' }
   if (state.status.ok !== true) return { ok: false, reason: 'status-not-ok' }
   if (typeof state.status.observedAt !== 'number' || now - state.status.observedAt > statusFreshMs) {
@@ -446,15 +570,29 @@ export function planRelease(state, opts = {}) {
   const gate = canRelease(state, now, opts)
   if (!gate.ok) return { release: [], phase: null, reason: gate.reason }
   const pending = gate.pending
-  const resuming = state.queue.filter((q) => q.state === 'resuming')
   const canaryBatch = Math.max(1, opts.canaryBatch ?? 1)
   const batch = Math.max(1, opts.batch ?? 1)
 
-  const totalResumedSoFar = state.queue.filter((q) => q.state === 'done').length
-  if (resuming.length > 0) {
-    // Single-flight: never start more while a canary/resume is in flight.
+  // Single-flight: only the HEAD of the pending queue may be 'resuming'. A
+  // non-head resuming row means two processes raced; release nobody and let
+  // the owner of that row settle it. A stale inflightAt (> 2 min) on a head
+  // row is reclaimable (a resumed-but-crashed instance must not block the
+  // queue forever).
+  const inflightStale = opts.inflightStaleMs ?? 120_000
+  const head = pending[0]
+  const nonHeadResuming = state.queue.some((q) => q.state === 'resuming' && q.key !== head?.key)
+  if (nonHeadResuming) return { release: [], phase: 'in-flight', reason: 'single-flight' }
+  if (state.inflight && typeof state.inflight.key === 'string' && state.inflight.key !== head?.key) {
     return { release: [], phase: 'in-flight', reason: 'single-flight' }
   }
+  if (head && head.state === 'resuming') {
+    const stale = typeof head.inflightAt === 'number' && now - head.inflightAt > inflightStale
+    if (!stale) return { release: [], phase: 'in-flight', reason: 'single-flight' }
+    // stale inflight: reclaim as a fresh attempt on the head only
+    head.state = 'queued'
+    head.inflightAt = null
+  }
+  const totalResumedSoFar = state.queue.filter((q) => q.state === 'done').length
   const limit = totalResumedSoFar === 0 ? canaryBatch : batch
   const release = pending.slice(0, Math.min(limit, pending.length)).map((q) => q.key)
   return {
@@ -479,10 +617,15 @@ export function publicStatus(state, now = Date.now()) {
     }
   }
   const failed = state.queue.filter((q) => q.state === 'failed')
+  const modelConstraints = state.modelConstraints && typeof state.modelConstraints === 'object'
+    ? Object.keys(state.modelConstraints).filter((m) => state.modelConstraints[m] && state.modelConstraints[m].blocked === true)
+    : []
   return {
     provider: state.provider,
     account: state.account,
     blocked: state.blocked === true,
+    blockedModels: modelConstraints,
+    inflight: !!(state.inflight && typeof state.inflight.key === 'string'),
     windows,
     blockedWindows: WINDOWS.filter((w) => state.windows[w].blocked),
     queuedCount: pendingCount(state),
@@ -501,3 +644,60 @@ export function publicStatus(state, now = Date.now()) {
     canRelease: state.blocked ? false : canRelease(state, now, { statusFreshMs: Infinity }).ok,
   }
 }
+
+// ── Cross-process polling leadership (single-leader per account) ────────────
+
+export const LEADER_LEASE_MS = 2 * 60_000
+
+/**
+ * Should this instance take (or renew) the polling lease?
+ * A live lease owned by another instance is respected until it expires; an
+ * expired lease (owner crashed or headless process exited) is taken over.
+ *
+ * @param {object} state
+ * @param {string} instanceId  this process's lease identity
+ * @param {number} now
+ * @param {number} [leaseMs]
+ * @returns {{leader: boolean, reason: string}}
+ */
+export function acquireLeader(state, instanceId, now = Date.now(), leaseMs = LEADER_LEASE_MS) {
+  const cur = state.leader
+  if (!cur || typeof cur.instanceId !== 'string' || typeof cur.expiresAt !== 'number' || cur.expiresAt <= now) {
+    state.leader = { instanceId, expiresAt: now + leaseMs, acquiredAt: now }
+    return { leader: true, reason: cur ? 'lease-expired' : 'first-leader' }
+  }
+  if (cur.instanceId === instanceId) {
+    cur.expiresAt = now + leaseMs
+    return { leader: true, reason: 'renew' }
+  }
+  return { leader: false, reason: `held-by-${cur.instanceId}` }
+}
+
+/** Whether this instance currently holds a live lease. */
+export function isLeader(state, instanceId, now = Date.now()) {
+  const cur = state.leader
+  return !!(cur && cur.instanceId === instanceId && typeof cur.expiresAt === 'number' && cur.expiresAt > now)
+}
+
+/** Release the lease if this instance owns it (explicit handoff on shutdown). */
+export function releaseLeader(state, instanceId, now = Date.now()) {
+  if (state.leader && state.leader.instanceId === instanceId) {
+    state.leader = null
+    state.updatedAt = now
+    return true
+  }
+  return false
+}
+
+// ── Polling table (documentation + status surface) ──────────────────────────
+
+export const POLL_TABLE = Object.freeze([
+  { when: 'breaker idle (no blocked window)', wait: 'no polling — timer cleared', note: 'status checks only on failure, manual Check now, or near-reset pull-in' },
+  { when: 'first block, waiting', wait: '5 min (base)', note: 'level 0; catches an early manual reset' },
+  { when: 'level n, still blocked', wait: '5 min x 1.7^n, capped 20 min', note: 'symmetric jitter +-25%; the band tops at 30 min' },
+  { when: 'backend reports wait > 1 h', wait: '2x the higher-level delay (max 30 min)', note: 'long-window backoff towards 15-30 min' },
+  { when: 'predicted reset inside the next delay', wait: 'reset + 2 s (floor 5 s)', note: 'resetInSeconds / Retry-After / rate-limit reset headers' },
+  { when: 'poll fails (network/auth/429/unknown schema)', wait: 'next level + any Retry-After (min 60 s, cap 30 min)', note: 'unknown is never treated as available' },
+  { when: 'manual Check now (POST /api/quota-guardian/check)', wait: 'immediate', note: 'single-flight shared with the timer poll' },
+  { when: 'cross-process', wait: 'one leader per account', note: '2 min lease, renewed per poll; non-leaders never poll' },
+])

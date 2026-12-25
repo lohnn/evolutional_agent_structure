@@ -159,8 +159,11 @@ test('429 via the agent/request-error waterfall opens the breaker, enqueues the 
   const payload = agentPayload('ses-A', { code: 'RATE_LIMIT', status: 429, message: '429 Too Many Requests: secret-prompt-body' });
   const waterfallNext = async () => { nextCalled += 1; return { kind: 'retry' }; };
   const decision = await ctx._emit('agent/request-error', payload, waterfallNext);
-  assert.deepEqual(decision, { kind: 'retry' });
-  assert.equal(nextCalled, 1, 'plugin must delegate next() unchanged');
+  // The native retry executor proposed a retry; the guardian suppresses it
+  // for quota-family failures while the breaker is open (the poller owns
+  // recovery) so the default retry budget does not hammer Berget.
+  assert.equal(nextCalled, 1, 'plugin must still ask the downstream recovery listener');
+  assert.equal(decision, undefined, 'quota-family retry is suppressed while blocked');
   await tick();
 
   const status = await svc.status();

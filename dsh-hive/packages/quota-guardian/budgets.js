@@ -42,12 +42,15 @@ export function sanitizeErrorForLog(message) {
  *   modelLimits?: object|null
  * }>}
  */
+/** Time-to-response cap: the status poll must never stack up in a single-flight. */
+const PROBE_TIMEOUT_MS = 8_000
+
 export async function fetchBudgets(deps) {
   const {
     tokenProvider,
     fetchImpl = globalThis.fetch,
     apiBase = process.env.BERGET_API_URL || DEFAULT_API,
-    timeoutMs = 15_000,
+    timeoutMs = PROBE_TIMEOUT_MS,
   } = deps || {}
 
   let token = null
@@ -83,6 +86,8 @@ export async function fetchBudgets(deps) {
     return { ok: false, errorCategory: 'rate-limit', retryAfterMs: retryAfterMs(res.headers) }
   }
   if (!res.ok) return { ok: false, errorCategory: `http-${res.status}` }
+  // Optional rate-limit metadata (headers are sanitized: only numeric facts).
+  const rl = rateLimitFacts(res.headers)
 
   let json
   try {
@@ -93,7 +98,26 @@ export async function fetchBudgets(deps) {
   }
   const sanitized = sanitizeBudgets(json)
   if (!sanitized) return { ok: false, errorCategory: 'bad-payload' }
-  return { ok: true, ...sanitized }
+  return { ok: true, ...sanitized, ...(rl ? { rateLimit: rl } : {}) }
+}
+
+/** Numeric-only rate-limit header facts (no free-form strings leave this module). */
+export function rateLimitFacts(headers) {
+  try {
+    const get = (n) => (headers && typeof headers.get === 'function' ? headers.get(n) : null)
+    const n = (v) => {
+      if (v === null || v === undefined || String(v).trim() === '') return null
+      const x = Number.parseFloat(String(v))
+      return Number.isFinite(x) ? x : null
+    }
+    const limit = n(get('ratelimit-limit') ?? get('x-ratelimit-limit'))
+    const remaining = n(get('ratelimit-remaining') ?? get('x-ratelimit-remaining'))
+    const resetInSeconds = n(get('ratelimit-reset') ?? get('x-ratelimit-reset'))
+    if (limit === null && remaining === null && resetInSeconds === null) return null
+    return { limit, remaining, resetInSeconds }
+  } catch {
+    return null
+  }
 }
 
 /** Status endpoints sometimes answer 429 with Retry-After; keep it a number of ms. */
