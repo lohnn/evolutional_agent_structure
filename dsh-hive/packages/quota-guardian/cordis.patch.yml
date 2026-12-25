@@ -1,0 +1,10 @@
+# dsh-quota-guardian profile bundle: joins the load stack of any profile that
+# adds this package as a dependency (`dsh plugin add` reconciles dsh.bundle
+# packages automatically — no user-patch rows needed).
+#
+# Config-free by design: the guardian reads the existing Berget credential
+# state (owned by dsh-berget-refresh) for a non-refresh, token-free status
+# poll and persists its own duplicate-safe queue state under ~/.dsh.
+- insert:
+    - id: dsh-quota-guardian
+      name: dsh-quota-guardian

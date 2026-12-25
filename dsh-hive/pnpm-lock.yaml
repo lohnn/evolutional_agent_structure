@@ -37,6 +37,8 @@ importers:
 
   packages/berget-usage: {}
 
+  packages/quota-guardian: {}
+
   packages/board:
     dependencies:
       '@deepseek-ai/schemastery':

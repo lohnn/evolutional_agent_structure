@@ -1,0 +1,28 @@
+{
+  "name": "dsh-quota-guardian",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Quota-aware circuit breaker and durable resume queue for Berget (and provider) quota exhaustion.",
+  "files": [
+    "index.js",
+    "core.js",
+    "budgets.js",
+    "cordis.patch.yml"
+  ],
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./core": "./core.js",
+    "./budgets": "./budgets.js",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
+}
