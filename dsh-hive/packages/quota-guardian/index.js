@@ -76,7 +76,12 @@ import {
 import { fetchBudgets, sanitizeErrorForLog, sanitizeBudgets } from './budgets.js';
 
 export const name = 'dsh-quota-guardian';
-export const inject = { optional: ['agents', 'sessions', 'credentials', 'webServer', 'bergetAuth'] };
+// Every service this plugin touches (credentials, webServer, agents, sessions)
+// is probed through ctx.get() — all optional. Cordis inject is a map of
+// REQUIRED service names in this DSH corridor; the earlier `{optional: [...]}`
+// shape was read as a requirement for a service literally named "optional",
+// leaving the plugin PENDING forever (observed in the live web log 2026-12-26).
+export const inject = [];
 
 const STATE_FILE = () => process.env.DSH_QUOTA_GUARDIAN_STATE || join(homedir(), '.dsh', 'quota-guardian.json');
 const CRED_STATE_FILE = () => join(homedir(), '.dsh', 'berget-credentials.json');
