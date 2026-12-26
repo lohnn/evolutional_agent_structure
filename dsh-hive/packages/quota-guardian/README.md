@@ -138,3 +138,60 @@ Covers classifier variants, multi-window tracking, early manual reset,
 adaptive poll schedule, duplicate events, process restart, concurrent
 plugin instances sharing a state file, non-quota errors, resume failure and
 the sanitized status surface.
+
+## Enabling on the live machine (web profile, link install)
+
+`dsh-hive/scripts/enable-quota-guardian.mjs` wires this package into the DSH
+**web** profile idempotently (dry-run by default; scope is ONLY the profile's
+`dsh-quota-guardian` dependency, its `dsh.profile.bundles` entry, and the
+`node_modules/dsh-quota-guardian` symlink). It never touches credentials,
+model catalogs, other dependencies/bundles, or other profiles.
+
+Run from `dsh-hive/`:
+
+```
+# 1. preview (writes nothing)
+node scripts/enable-quota-guardian.mjs --dsh-home /root/.dsh
+
+# 2. apply (creates a timestamped backup of package.json, atomic write, symlink)
+node scripts/enable-quota-guardian.mjs --dsh-home /root/.dsh --apply
+
+# 3. verify the enabled state (exit 0 = enabled, link resolves)
+node scripts/enable-quota-guardian.mjs --dsh-home /root/.dsh --check
+```
+
+After `--apply`, restart `dsh-web` (operator-approved; it reloads the profile
+and plugin). Then check the live surfaces:
+
+```
+curl -s http://127.0.0.1:4501/api/quota-guardian/status | head -c 600
+curl -s -X POST -H 'origin: http://127.0.0.1:4501' http://127.0.0.1:4501/api/quota-guardian/check | head -c 600
+```
+
+The status route is a sanitized GET (blocked windows, queued count,
+last/next check, error category — no tokens or prompt text). The check route
+is POST-only and same-origin fenced.
+
+### Rollback
+
+```
+# remove the symlink
+rm /root/.dsh/profiles/web/node_modules/dsh-quota-guardian
+# restore the pre-enable package.json from its timestamped backup
+cp /root/.dsh/profiles/web/package.json.bak-<ISO-ts> /root/.dsh/profiles/web/package.json
+# then restart dsh-web (operator-approved)
+```
+
+The backup file name is printed by `--apply` (e.g.
+`package.json.bak-2026-12-27T-...`); pick the newest one under
+`/root/.dsh/profiles/web/`.
+
+`--check` exits 1 before enablement and 0 once enabled; it also fails if the
+symlink stops resolving (drift detection). Malformed `package.json`, a
+conflicting existing `dsh-quota-guardian` dependency value, a non-symlink
+`node_modules/dsh-quota-guardian`, or a link to a different directory are all
+refused without writes.
+
+**Scope note**: this is a live-machine LINK enablement only. Other machines
+are NOT covered — they need a kit tarball (`pnpm rebake`), which stays
+deferred until live verification.
