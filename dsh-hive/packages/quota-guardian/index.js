@@ -429,10 +429,22 @@ export function apply(ctx) {
     if (stopped) return;
     if (pollTimer) clearTimeout(pollTimer);
     pollTimer = null;
-    if (!state.blocked) return;
+    const pending = pendingCount(state) > 0;
+    // Nothing to wait for when the breaker is closed AND the queue is empty.
+    // A queued session whose breaker has cleared must still get a release
+    // tick — stranding it was a LIVE bug observed 2026-12-26 (a queued session
+    // sat while the breaker was open-closed in the same poll tick).
+    if (!state.blocked && !pending) return;
     const now = Date.now();
     let due = state.nextCheckAt;
-    if (due === null || due === undefined) due = now + nextCheckDelayMs({ level: 0, resetAt: soonestBlockedReset(state, now), now, jitter: () => lastPollJitter });
+    if (due === null || due === undefined) {
+      due = state.blocked
+        ? now + nextCheckDelayMs({ level: 0, resetAt: soonestBlockedReset(state, now), now, jitter: () => lastPollJitter })
+        : now + Math.min(30 * 60_000, Math.max(60_000, nextCheckDelayMs({ level: 6, now, jitter: () => lastPollJitter })));
+    }
+    // A cleared breaker with a pending queue: refresh the status on the next
+    // tick and release (the timer body calls checkStatus + attemptRelease).
+    if (!state.blocked && pending && due <= now) due = now + 60_000;
     const delay = Math.max(0, due - now);
     pollTimer = setTimeout(async () => {
       pollTimer = null;
@@ -1034,11 +1046,11 @@ export function apply(ctx) {
     try {
       await load();
       await resolveMessageFactory();
-      if (state.blocked) {
-        // Restart with a block in force: schedule from persisted state, never
-        // reset the queue or the reset prediction.
+      if (state.blocked || pendingCount(state) > 0) {
+        // Restart with a block in force or a pending queue: schedule from
+        // persisted state, never reset the queue or the reset prediction.
         schedulePoll();
-        log.info?.('[dsh-quota-guardian] rehydrated block (queued=%d, next check in %ds)', pendingCount(state), Math.round(Math.max(0, (state.nextCheckAt ?? 0) - Date.now()) / 1000));
+        log.info?.('[dsh-quota-guardian] rehydrated (blocked=%s, queued=%d, next check in %ds)', state.blocked, pendingCount(state), Math.round(Math.max(0, (state.nextCheckAt ?? 0) - Date.now()) / 1000));
       }
     } catch (e) {
       log.warn?.('[dsh-quota-guardian] boot rehydrate failed: %s', messageOf(e));

@@ -100,3 +100,23 @@ test('timer: the poller opens the breaker, waits, polls once, and releases the q
 });
 
 test.after(() => { srv.close(); });
+
+test('release tick fires even when the breaker is already clear with a pending queue', async () => {
+  // Direct: with blocked=false and a queued item, schedulePoll arms a timer so
+  // attemptRelease runs without waiting for a fresh failure.
+  const { default: fs } = await import('node:fs');
+  // Reuse a fresh plugin instance with an isolated state path.
+  process.env.DSH_QUOTA_GUARDIAN_STATE = join(home, '.dsh', 'poller-release.json');
+  const resumes = [];
+  const ctx = makeCtx(resumes);
+  plugin.apply(ctx);
+  await new Promise((r) => setTimeout(r, 30));
+  const svc = ctx._provided.get('quotaGuardian');
+  // enqueue a pointer directly while the breaker stays closed
+  await svc.enqueue({ sessionId: 'ses-pending' });
+  // simulate a clear: checkNow (leader) polls, sees room, calls attemptRelease
+  const res = await svc.checkNow();
+  assert.equal(res.status.blocked, false);
+  assert.equal(res.released.length, 1, 'queued session released on the release path');
+  assert.equal(resumes.length, 1);
+});

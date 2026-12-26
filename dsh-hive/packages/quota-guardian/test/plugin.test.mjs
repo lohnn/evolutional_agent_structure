@@ -394,3 +394,23 @@ test('routes register late via ctx.inject when webServer appears after apply', a
     for (const d of ctx._disposers) d();
   }
 });
+
+test('a queued session is released after the breaker clears (no stranding)', async () => {
+  // Live bug 2026-12-26: breaker cleared inside a poll tick while a session was
+  // queued; schedulePoll() returned early on !blocked and nothing scheduled a
+  // release tick, so the queued session was stranded.
+  isolatedState();
+  const ctx = makeCtx();
+  plugin.apply(ctx);
+  await tick();
+  const svc = ctx._provided.get('quotaGuardian');
+  await ctx._emit('agent/request-error', agentPayload('ses-strand', { code: 'RATE_LIMIT', status: 429 }), async () => undefined);
+  await tick();
+  budgetResponse = { status: 200, body: sampleBudgets(0, 10, 20) };
+  const res = await svc.checkNow();
+  assert.equal(res.status.blocked, false);
+  assert.equal(res.released.length, 1, 'the queued session released in the same tick as the clear');
+  assert.equal(ctx._followups.length, 1);
+  assert.equal((await svc.status()).queuedCount, 0);
+  for (const d of ctx._disposers) d();
+});
