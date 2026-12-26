@@ -149,7 +149,7 @@ test('plugin registers status/check routes and a quotaGuardian service', async (
   for (const d of ctx._disposers) d();
 });
 
-test('429 via the agent/request-error waterfall opens the breaker, enqueues the session, and delegates next()', async () => {
+test('quota 429 opens the breaker, enqueues the session, and VETOES the native retry chain', async () => {
   const ctx = freshCtx();
   plugin.apply(ctx);
   await tick();
@@ -159,11 +159,11 @@ test('429 via the agent/request-error waterfall opens the breaker, enqueues the 
   const payload = agentPayload('ses-A', { code: 'RATE_LIMIT', status: 429, message: '429 Too Many Requests: secret-prompt-body' });
   const waterfallNext = async () => { nextCalled += 1; return { kind: 'retry' }; };
   const decision = await ctx._emit('agent/request-error', payload, waterfallNext);
-  // The native retry executor proposed a retry; the guardian suppresses it
-  // for quota-family failures while the breaker is open (the poller owns
-  // recovery) so the default retry budget does not hammer Berget.
-  assert.equal(nextCalled, 1, 'plugin must still ask the downstream recovery listener');
-  assert.equal(decision, undefined, 'quota-family retry is suppressed while blocked');
+  // A quota-family failure that opens the breaker VETOES the rest of the
+  // waterfall (next() is never called) so the native dsh-llm-retry five-retry
+  // budget cannot hammer Berget during a long block.
+  assert.equal(nextCalled, 0, 'downstream retry chain must not run for a confirmed quota block');
+  assert.equal(decision, undefined, 'failure is terminal for this step');
   await tick();
 
   const status = await svc.status();

@@ -335,9 +335,15 @@ export function applyStatus(state, snapshot, now = Date.now(), opts = {}) {
   // per period). Unknown stays blocked.
   const modelCleared = []
   if (state.modelConstraints && typeof state.modelConstraints === 'object') {
+    const anyWindowBlocked = WINDOWS.some((w) => state.windows[w].blocked)
     for (const model of Object.keys(state.modelConstraints)) {
       const mc = state.modelConstraints[model]
       if (!mc || mc.blocked !== true) continue
+      // A model constraint can clear only when EVERY quota window has cleared
+      // AND the model's own per-model percent is below the ceiling in every
+      // window it is observed in. A window-level block (weekly/monthly) still
+      // holds the model blocked even if its own map reads 0 in the daily one.
+      if (anyWindowBlocked) continue
       const perWindow = []
       for (const w of WINDOWS) {
         const map = snapshot.windows && snapshot.windows[w] && snapshot.windows[w].models

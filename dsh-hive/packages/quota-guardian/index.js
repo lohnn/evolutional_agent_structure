@@ -50,7 +50,7 @@ import { readFile, writeFile, mkdir, unlink, stat } from 'node:fs/promises';
 import { openSync, writeSync, closeSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, createHash } from 'node:crypto';
 import {
   WINDOWS,
   createState,
@@ -92,12 +92,31 @@ const CONTINUATION_TEXT =
 // Tools that dispatch automated model work and are gated pre-flight while
 // blocked (capacity scheduled, no 429 spent per session). User controls,
 // memory, board, mail, and inspection stay live.
+// Tool names that START or CONTINUE automated model work. The real registrations
+// live in the HELM packages and come in two spellings each (canonical hive_* +
+// helm_* alias twin, P2 alias cycle) — BOTH must be gated or a caller on the
+// alias spelling bypasses the gate. Verified against:
+//   evolution/src/index.ts: hive_dispatch/helm_crew_dispatch (startActivation),
+//     hive_send/helm_crew_send + hive_peer_message/helm_peer_message (sendMessage
+//     → cold-resume/followup), hive_peer_spawn/helm_peer_spawn (spawns a peer session),
+//     hive_signal/helm_comms_signal (delivers into a session = starts a turn)
+//   helm/src/index.ts: helm_dispatch (startActivation), helm_prompt/helm_resume (sendMessage)
+//   dsh-tool-subagent: subagent / subagent_*; schedule_run; dispatch tools.
+// NOT gated (user controls / memory / read-only): helm_status, helm_collect,
+// helm_cancel, hive_children, hive_peers, hive_listen, hive_board_*, hive_hat_*,
+// hive_dream_* (except begin/complete which don't spend model tokens),
+// schedule_list/view/edit, read/bash/edit/write/etc.
 const GATED_TOOLS = new Set([
-  'helm_dispatch',
+  // dispatch-capable (start a new child or peer = model spend)
+  'helm_dispatch', 'helm_peer_spawn', 'helm_crew_dispatch', 'hive_dispatch',
+  'hive_peer_spawn',
+  // continue/resume to an existing session (idle session starts a turn = spend)
+  'helm_prompt', 'helm_resume', 'helm_crew_send', 'hive_send',
+  'helm_peer_message', 'hive_peer_message', 'hive_signal', 'helm_comms_signal',
+  // subagent family (dsh-tool-subagent)
   'subagent', 'subagent_spawn', 'subagent_fork', 'subagent_start',
   'spawn_agent', 'agent_spawn', 'dispatch', 'capability_dispatch',
-  // Scheduler tools that start automated work now. schedule_list / schedule_view
-  // / schedule_edit remain live (user control / inspection).
+  // scheduler tools that start automated work now
   'schedule_run',
 ]);
 
@@ -490,7 +509,18 @@ export function apply(ctx) {
       const agent = exec && exec.agent;
       const sessionId = agent && (agent.session?.id ?? agent.id) ? String(agent.session?.id ?? agent.id) : null;
       const args = exec && exec.arguments && typeof exec.arguments === 'object' ? exec.arguments : {};
-      const workRef = typeof args.intent === 'string' ? `tool:${toolName}:${args.intent.slice(0, 80)}` : `tool:${toolName}`;
+      // Work reference: NEVER a prompt fragment. A prompt/brief/message text
+      // is sensitive; the pointer carries only the tool name plus a short
+      // stable hash of the argument set (no readable prompt content).
+      let workRef = `tool:${toolName}`;
+      try {
+        const intentArg = ['intent', 'prompt', 'taskBrief', 'brief', 'text', 'message', 'instructions', 'label', 'capability', 'name']
+          .map((k) => args[k]).find((v) => typeof v === 'string' && v.length > 0);
+        if (intentArg) {
+          const digest = createHash('sha256').update(String(intentArg)).digest('hex').slice(0, 10);
+          workRef = `tool:${toolName}:${digest}`;
+        }
+      } catch {}
       const now = Date.now();
       if (sessionId) {
         enqueueResume(state, {
@@ -500,15 +530,20 @@ export function apply(ctx) {
         await save();
       }
       // The gate is capacity scheduling, not a refusal: we record the intent
-      // and deny the dispatch with a structured "queued" reason so the model
-      // knows the work will resume when quota clears.
+      // and deny the dispatch with a structured QUEUED receipt so the model
+      // knows the work is parked (not failed) and will resume when quota
+      // clears. The deny skips the tool body, so no session is spawned and no
+      // 429 is spent.
       const blockedWindows = WINDOWS.filter((w) => state.windows[w].blocked);
+      const blockedModels = Object.keys(state.modelConstraints || {}).filter((m) => state.modelConstraints[m]?.blocked);
+      const idempotencyKey = `gate:${toolName}:${workRef}`;
       const reason =
-        `quota-guardian: automated work is paused while quota windows are blocked (${blockedWindows.join(', ') || 'model constraint'}); ` +
-        'this dispatch was queued and will resume automatically once quota allows (check GET /api/quota-guardian/status).';
-      gateQueue.push({ sessionId, workRef, toolName, at: now });
+        `queued: quota-guardian parked this ${toolName} call while quota is blocked (${[...blockedWindows, ...blockedModels].join(', ') || 'model constraint'}); ` +
+        'no session was started; the pointer is in the durable queue and will resume automatically when quota allows ' +
+        '(status: GET /api/quota-guardian/status).';
+      gateQueue.push({ sessionId, workRef, toolName, idempotencyKey, at: now });
       log.info?.('[dsh-quota-guardian] pre-flight gate queued %s for %s', toolName, sessionId ?? 'unknown-session');
-      return { kind: 'deny', reason };
+      return { kind: 'deny', reason, info: { name: 'QuotaGuardianQueued', code: 'QUOTA_GUARD_QUEUED' } };
     } catch (e) {
       log.warn?.('[dsh-quota-guardian] pre-flight gate failed: %s', messageOf(e));
       return { kind: 'allow' }; // fail-open for the gate itself: never break tools on our error
@@ -526,16 +561,27 @@ export function apply(ctx) {
 
   // ── session failure observers ──────────────────────────────────────────────
 
-  // 1) The public agent-loop waterfall. For non-quota failures we delegate
-  //    next() unchanged so ordinary retry/terminal behaviour is untouched.
-  //    For quota-family failures we classify and (when the breaker is open or
-  //    opens now) return no decision — the failure becomes terminal for this
-  //    step and the session is queued — so the native retry executor never
-  //    spends the default retry budget hammering Berget during a long block.
-  //    A later listener may still own recovery: we ask next() first and only
-  //    swallow a downstream `retry` for a quota-family failure.
+  // 1) The public agent-loop waterfall (cordis waterfall: listeners run
+  //    outermost-first and a listener that does NOT call next() vetoes the
+  //    rest of the chain, including the native retry executor).
+  //
+  //    For a CONFIRMED long-window quota block (daily/weekly/monthly or a
+  //    per-model constraint opened by this failure, i.e. the breaker is open
+  //    after classification) we VETO the chain: return undefined without
+  //    calling next(). That is what stops the default @deepseek-ai/dsh-llm-retry
+  //    five-retry budget (500ms..10s, RATE_LIMIT in retryableCodes) from
+  //    hammering Berget while a long quota window is exhausted. The poller
+  //    owns recovery; the session is durably queued.
+  //
+  //    For an ordinary transient 429 / non-quota failure we call next()
+  //    unchanged so native retry/terminal behaviour is preserved. A quota
+  //    failure while the breaker is NOT open (no confirmed long block — e.g.
+  //    a single stray 429 before the status poll has confirmed a window) is
+  //    likewise delegated, so short native retries still apply to transient
+  //    throttling.
   const offRequestError = ctx.on?.('agent/request-error', async (payload, next) => {
     let quotaFamily = false;
+    let veto = false;
     try {
       const agent = payload && payload.agent;
       const failure = payload && payload.failure;
@@ -557,21 +603,24 @@ export function apply(ctx) {
             log.warn?.('[dsh-quota-guardian] request-error observer failed: %s', messageOf(e));
           });
         }
+        await load();
+        // Confirmed block: the breaker is open after classification. Only then
+        // do we veto the native retry budget. An unconfirmed quota error
+        // (breaker not open) delegates normally.
+        veto = quotaFamily && state.blocked === true;
       }
     } catch (e) {
       log.warn?.('[dsh-quota-guardian] request-error observer threw: %s', messageOf(e));
     }
-    const downstream = await next();
-    if (!quotaFamily) return downstream;
-    if (downstream && downstream.kind === 'retry') {
-      // Suppress the native retry on quota-family failures while the breaker
-      // is open: the poller owns recovery. Returning undefined leaves the
-      // step terminal and the session durably queued. Non-quota failures keep
-      // whatever the retry executor decided.
-      await load();
-      if (state.blocked) return undefined;
+    if (veto) {
+      // Do NOT call next(): the native retry executor (and any other recovery
+      // listener) is skipped for this failed step. Returning undefined leaves
+      // the failure terminal; the session is already queued above and the
+      // poller will resume it when every window allows.
+      log.info?.('[dsh-quota-guardian] suppressed native retry for blocked quota failure (provider=%s)', payload?.provider ?? 'unknown');
+      return undefined;
     }
-    return downstream;
+    return next();
   });
 
   // 2) The durable turn/end error — the terminal record when no retry owner

@@ -125,7 +125,7 @@ const tick = (ms = 30) => new Promise((r) => setTimeout(r, ms));
 
 // ── 1) pre-flight gate ───────────────────────────────────────────────────────
 
-test('1a: tools/pre-execute gate denies automated dispatch while blocked and queues a pointer', async () => {
+test('1a: tools/pre-execute gate denies automated dispatch while blocked and returns a QUEUED receipt', async () => {
   freshState();
   const ctx = makeCtx();
   plugin.apply(ctx);
@@ -135,21 +135,35 @@ test('1a: tools/pre-execute gate denies automated dispatch while blocked and que
   await tick();
   assert.equal((await svc.status()).blocked, true);
 
-  let nextCalled = 0;
-  const decision = await ctx._emitWaterfall('tools/pre-execute', {
-    name: 'helm_dispatch', arguments: { intent: 'do a thing', coordinators: '[{"taskBrief":"secret"}]' }, agent: { id: 'caller-1', session: { id: 'caller-1' } },
-  }, async () => { nextCalled += 1; return { kind: 'allow' }; });
-  assert.equal(decision.kind, 'deny');
-  assert.match(decision.reason, /queued/);
-  assert.equal(nextCalled, 0, 'gated tool is not allowed to run');
+  // Real registered names (both spellings) that start/continue automated work:
+  // hive_dispatch/helm_crew_dispatch, hive_peer_spawn/helm_peer_spawn,
+  // hive_send/helm_crew_send, hive_peer_message/helm_peer_message, hive_signal,
+  // helm_dispatch, helm_prompt, helm_resume, subagent, schedule_run.
+  for (const name of [
+    'helm_dispatch', 'hive_dispatch', 'helm_crew_dispatch',
+    'hive_peer_spawn', 'helm_peer_spawn',
+    'hive_send', 'helm_crew_send', 'helm_prompt', 'helm_resume',
+    'hive_peer_message', 'helm_peer_message', 'hive_signal', 'helm_comms_signal',
+    'subagent', 'subagent_spawn', 'schedule_run',
+  ]) {
+    let nextCalled = 0;
+    const decision = await ctx._emitWaterfall('tools/pre-execute', {
+      name, arguments: { intent: 'do a thing', prompt: 'secret prompt body', taskBrief: 'secret' }, agent: { id: 'caller-1', session: { id: 'caller-1' } },
+    }, async () => { nextCalled += 1; return { kind: 'allow' }; });
+    assert.equal(decision.kind, 'deny', `${name} is gated`);
+    assert.match(decision.reason, /^queued:/, `${name} returns a queued receipt`);
+    assert.equal(decision.info?.code, 'QUOTA_GUARD_QUEUED');
+    assert.equal(nextCalled, 0, `${name} body must not run (no spawn, no 429)`);
+  }
 
   const st = await svc.status();
-  assert.equal(st.queuedCount, 2, 'the gated work was queued as a pointer beside the model-failure session');
+  assert.ok(st.queuedCount >= 17, 'gated work queued as pointers beside the model-failure session');
   const disk = JSON.parse(readFileSync(process.env.DSH_QUOTA_GUARDIAN_STATE, 'utf8'));
   assert.equal(JSON.stringify(disk).includes('secret'), false, 'no prompt payload in queue state');
 
-  // User controls / memory / board / mail / inspection stay live.
-  for (const name of ['helm_status', 'board_create', 'hive_signal', 'read', 'bash', 'helm_prompt', 'helm_collect']) {
+  // User controls / memory / board / inspection stay live.
+  for (const name of ['helm_status', 'helm_collect', 'helm_cancel', 'hive_children', 'hive_peers', 'hive_listen',
+    'board_create', 'read', 'bash', 'schedule_list', 'schedule_view', 'schedule_edit', 'hive_hat_list', 'hive_dream_list']) {
     const d = await ctx._emitWaterfall('tools/pre-execute', { name, arguments: {}, agent: { id: 'caller-1', session: { id: 'caller-1' } } }, async () => ({ kind: 'allow' }));
     assert.equal(d.kind, 'allow', `${name} is not gated`);
   }
