@@ -372,3 +372,25 @@ test('inject export is a cordis-valid inject (array, no bogus service names)', a
   assert.equal(typeof plugin.name, 'string');
   assert.equal(typeof plugin.apply, 'function');
 });
+
+test('routes register late via ctx.inject when webServer appears after apply', async () => {
+  {
+    isolatedState();
+    const ctx = makeCtx();
+    const registered = [];
+    let webServerCb = null;
+    // no webServer at apply time; ctx.inject parks a wait like cordis does
+    ctx.get = ((orig) => (svc) => (svc === 'webServer' ? undefined : orig(svc)))(ctx.get);
+    ctx.inject = (deps, cb) => { webServerCb = { deps, cb }; };
+    plugin.apply(ctx);
+    await tick();
+    assert.equal(registered.length, 0);
+    // now provide webServer and fire the parked callback
+    const ws = { register: (route) => { registered.push(route.path); return () => {}; } };
+    ctx.get = ((orig) => (svc) => (svc === 'webServer' ? ws : orig(svc)))(ctx.get);
+    assert.ok(webServerCb, 'ctx.inject wait registered');
+    webServerCb.cb({ get: (svc) => (svc === 'webServer' ? ws : ctx.get(svc)) });
+    assert.deepEqual(registered.sort(), ['/api/quota-guardian/check', '/api/quota-guardian/status']);
+    for (const d of ctx._disposers) d();
+  }
+});

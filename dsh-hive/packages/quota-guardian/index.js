@@ -909,8 +909,15 @@ export function apply(ctx) {
     return false;
   }
 
-  const webServer = ctx.get('webServer');
-  if (webServer && typeof webServer.register === 'function') {
+  // Register the HTTP surface. Composition order must not decide whether the
+  // routes exist: with an empty `inject` this plugin can activate BEFORE the
+  // webserver row provides `webServer` (observed live 2026-12-26 — the plugin
+  // was active and handling a real 429 while both routes 404'd because the
+  // apply-time probe saw no webServer). Probe now; if absent, park a
+  // ctx.inject wait that fires whenever the service appears (the same pattern
+  // dsh-berget-usage uses for providerUsage).
+  function registerRoutes(webServer) {
+    if (!webServer || typeof webServer.register !== 'function') return false;
     ctx.effect(() => webServer.register({
       kind: 'exact',
       path: STATUS_ROUTE,
@@ -960,6 +967,19 @@ export function apply(ctx) {
         }
       },
     }), 'quota-guardian check-now route');
+    return true;
+  }
+
+  const routesRegisteredNow = registerRoutes(ctx.get('webServer'));
+  if (!routesRegisteredNow) {
+    if (typeof ctx.inject === 'function') {
+      // Wait for the webserver row; the callback runs when (or if) it arrives.
+      ctx.inject(['webServer'], (wsCtx) => {
+        registerRoutes(wsCtx.get('webServer'));
+      });
+    } else {
+      log.warn?.('[dsh-quota-guardian] webServer unavailable and ctx.inject absent — HTTP status route unavailable');
+    }
   }
 
   // ── service exposure (in-process callers can drive the same surface) ───────
