@@ -362,3 +362,13 @@ test('no token available: poll fails closed as no-token, breaker stays open', as
 });
 
 test.after(() => { srv.close(); });
+
+test('inject export is a cordis-valid inject (array, no bogus service names)', async () => {
+  // Cordis resolves `inject` as a map of REQUIRED service names: any object
+  // key is a required service. The earlier `{optional: [...]}` made the plugin
+  // wait forever for a service named "optional" (live web log: pending).
+  assert.ok(Array.isArray(plugin.inject), 'inject must be an array');
+  assert.deepEqual(plugin.inject, [], 'all services are optional via ctx.get');
+  assert.equal(typeof plugin.name, 'string');
+  assert.equal(typeof plugin.apply, 'function');
+});
