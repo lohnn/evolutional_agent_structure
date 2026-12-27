@@ -27,9 +27,12 @@
  *
  * Model routing: each child's LLM route rides `agentOptions`
  * {provider, model, reasoningEffort} — the per-child override the runtime
- * merges over the parent's options. Static defaults here; the Berget System
- * One decision API (scratch/helm-spike/decision-router.ts) can drive it once
- * wired — the routing decision just becomes the agentOptions values.
+ * merges over the parent's options. Static defaults: bosun targets ride the
+ * DeepSeek coordinator route, hands targets the GLM deckhand route; an
+ * explicit model/reasoningEffort override is never refused (a deviation from
+ * the role's default route is noted on the dispatch result line). The Berget
+ * System One decision API (scratch/helm-spike/decision-router.ts) can drive
+ * it once wired — the routing decision just becomes the agentOptions values.
  *
  * NOTE (spike scope): the activation registry is per-plugin-instance memory.
  * A host restart clears it, and a child's activation handle is required for
@@ -73,10 +76,13 @@ interface ModelRoute {
   reasoningEffort?: string
 }
 
-// Route defaults: both role classes ride DeepSeek V4.1 Flash on the
-// berget provider; the coordinator (bosun) tier keeps the higher reasoning
-// effort than the worker (hands) tier. Explicit per-child model /
-// reasoningEffort overrides still win in helm_dispatch below.
+// Route defaults (WI-137: DeepSeek bosuns with GLM deckhands): the bosun
+// (coordinator) tier stays on DeepSeek V4.1 Flash at medium reasoning
+// effort; the hands (worker) tier runs the GLM deckhand route —
+// zai-org/GLM-5.3-Flash at low effort — both on the berget provider.
+// Explicit per-child model/reasoningEffort overrides always win below and
+// are never refused; the dispatch result only NOTES when the effective
+// route deviates from the target's role default.
 const DEFAULT_COORDINATOR_ROUTE: ModelRoute = {
   provider: "berget",
   model: "deepseek-ai/DeepSeek-V4.1-Flash-1214",
@@ -85,7 +91,7 @@ const DEFAULT_COORDINATOR_ROUTE: ModelRoute = {
 
 const DEFAULT_WORKER_ROUTE: ModelRoute = {
   provider: "berget",
-  model: "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+  model: "zai-org/GLM-5.3-Flash",
   reasoningEffort: "low",
 }
 
@@ -167,7 +173,9 @@ export function apply(ctx: HelmCtx) {
         "Returns immediately with each child's durable session id (childId), target preset, and model route. " +
         "Children keep working in the background; their completion notice arrives as a message. " +
         "Steer with helm_prompt, collect with helm_collect, stop with helm_cancel. " +
-        "Model routing: give each coordinator an explicit model override, or omit for the role's default route.",
+        "Model routing: coordinators (bosun) default to the DeepSeek route and hands defaults to the GLM deckhand route; " +
+        "give an explicit model/reasoningEffort override or omit for the role's default route — explicit overrides are " +
+        "never refused; the child's result line notes when the effective route deviates from the role default.",
       parameters: {
         intent: reqStr("The user's intent this dispatch serves (for the coordination log)"),
         coordinators: str(
@@ -273,13 +281,13 @@ export function apply(ctx: HelmCtx) {
           const target = targets[i].target
           try {
             // Route: derive from the resolved TARGET only (§5.1) — hands
-            // defaults to the worker route, every other target to the
-            // coordinator route. workerDefault's cheap route is retained
-            // through its hands target selection; an explicit per-child
-            // model/reasoningEffort still wins below.
-            let childRoute: Record<string, unknown> | undefined = routeToAgentOptions(
-              defaultRouteClassFor(target) === "worker" ? DEFAULT_WORKER_ROUTE : DEFAULT_COORDINATOR_ROUTE,
-            )
+            // defaults to the GLM deckhand worker route, every other target
+            // to the DeepSeek coordinator route. An explicit per-child
+            // model/reasoningEffort still overrides the route below.
+            const defaultRoute =
+              defaultRouteClassFor(target) === "worker" ? DEFAULT_WORKER_ROUTE : DEFAULT_COORDINATOR_ROUTE
+            const defaultAgentOptions = routeToAgentOptions(defaultRoute)
+            let childRoute: Record<string, unknown> | undefined = defaultAgentOptions
             if (spec.model) {
               const [provider, ...rest] = spec.model.split("/")
               childRoute = {
@@ -290,6 +298,17 @@ export function apply(ctx: HelmCtx) {
             } else if (spec.reasoningEffort && childRoute) {
               childRoute = { ...childRoute, reasoningEffort: spec.reasoningEffort }
             }
+            // Explicit-route trace (non-blocking): when the effective route
+            // deviates from the target's role default, note it on the child's
+            // result line so the deviation is observable in the dispatch log
+            // — never a refusal; explicit overrides stay fully supported.
+            const routeOverridden =
+              childRoute !== undefined &&
+              defaultAgentOptions !== undefined &&
+              JSON.stringify(childRoute) !== JSON.stringify(defaultAgentOptions)
+            const overrideNote = routeOverridden
+              ? ` · explicit override (default ${defaultRoute.model} @ ${defaultRoute.reasoningEffort})`
+              : ""
 
             const label = spec.title ?? `helm: ${intent.slice(0, 60)}`
             // §5.2: agentPreset is mandatory for role dispatch — the child
@@ -318,7 +337,14 @@ export function apply(ctx: HelmCtx) {
               preset: target,
               state,
             })
-            results.push({ childId: activation.childId, name: activation.name, label, preset: target, model: childRoute })
+            results.push({
+              childId: activation.childId,
+              name: activation.name,
+              label,
+              preset: target,
+              model: childRoute,
+              overrideNote,
+            })
             log("info", "[helm_dispatch] role child started", {
               childId: activation.childId,
               label,
@@ -336,7 +362,7 @@ export function apply(ctx: HelmCtx) {
           ...results.map((r) =>
             r.error
               ? `- FAILED (${r.label}): ${r.error}`
-              : `- ${r.name ?? "?"} — childId ${r.childId} · preset ${r.preset}${r.model ? ` · route ${JSON.stringify(r.model)}` : ""} · "${r.label}"`,
+              : `- ${r.name ?? "?"} — childId ${r.childId} · preset ${r.preset}${r.model ? ` · route ${JSON.stringify(r.model)}` : ""}${r.overrideNote ?? ""} · "${r.label}"`,
           ),
           "",
           "Steer with helm_prompt(childId, text); check with helm_status; collect with helm_collect(childId).",

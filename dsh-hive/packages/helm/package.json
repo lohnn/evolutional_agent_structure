@@ -1,6 +1,6 @@
 {
   "name": "@hive/dsh-helm",
-  "version": "0.0.11",
+  "version": "0.0.12",
   "private": true,
   "files": [
     "dist"
@@ -20,6 +20,10 @@
     "./role-gate": {
       "types": "./dist/role-gate.d.ts",
       "default": "./dist/role-gate.js"
+    },
+    "./bosun-guard": {
+      "types": "./dist/bosun-guard.d.ts",
+      "default": "./dist/bosun-guard.js"
     },
     "./package.json": "./package.json"
   },

@@ -171,10 +171,12 @@ test("explicit per-child model overrides the role-derived route; reasoningEffort
   dispose()
 })
 
-// ── Default model routes: deepseek V4.1 flash ──────────────────────────────
+// ── Default model routes: DeepSeek coordinators, GLM deckhands (WI-137) ────
 
-/** The default model for both role classes (bosun medium, hands low). */
+/** The coordinator default (bosun tier, medium effort). */
 const DEEPSEEK_FLASH = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
+/** The worker default (hands tier, low effort) — the GLM deckhand route. */
+const GLM_DECKHAND = "zai-org/GLM-5.3-Flash"
 
 test("default routes: a Helmsman's helm_dispatch bosuns get deepseek V4.1 flash/berget/medium", async () => {
   const captured = []
@@ -192,7 +194,7 @@ test("default routes: a Helmsman's helm_dispatch bosuns get deepseek V4.1 flash/
   dispose()
 })
 
-test("default routes: a bosun's helm_dispatch hands get the deepseek worker route (low)", async () => {
+test("default routes: a bosun's helm_dispatch hands get the GLM deckhand route (low), not the coordinator model", async () => {
   const captured = []
   const { byName, dispose } = collectTools(baseCtx({
     subagents: makeSubagents(captured),
@@ -202,19 +204,19 @@ test("default routes: a bosun's helm_dispatch hands get the deepseek worker rout
   assert.strictEqual(captured[0].agentPreset, "hands")
   assert.deepStrictEqual(captured[0].agentOptions, {
     provider: "berget",
-    model: DEEPSEEK_FLASH,
+    model: GLM_DECKHAND,
     reasoningEffort: "low",
   })
   dispose()
 })
 
-test("override precedence: explicit model and reasoningEffort both beat the deepseek defaults; partial overrides keep the remaining default", async () => {
+test("override precedence: explicit model and reasoningEffort both beat the defaults; partial overrides keep the remaining route default", async () => {
   const captured = []
   const { byName, dispose } = collectTools(baseCtx({ subagents: makeSubagents(captured) }))
   await byName.helm_dispatch.execute(
     { intent: "overrides", coordinators: JSON.stringify([
       { taskBrief: "full model+effort", role: "hands", model: "berget/zai-org/GLM-5.3-Flash", reasoningEffort: "high" },
-      { taskBrief: "model only", role: "bosun", model: "berget/zai-org/GLM-5.3-Flash" },
+      { taskBrief: "model only", role: "bosun", model: "berget/deepseek-ai/DeepSeek-V4.1-Flash-1214" },
       { taskBrief: "effort only", role: "hands", reasoningEffort: "medium" },
     ]) },
     exec(HELM_SESSION),
@@ -222,19 +224,55 @@ test("override precedence: explicit model and reasoningEffort both beat the deep
   // model replaces provider+model (and effort only when given); no effort → none injected.
   assert.deepStrictEqual(captured[0].agentOptions, {
     provider: "berget",
-    model: "zai-org/GLM-5.3-Flash",
+    model: GLM_DECKHAND,
     reasoningEffort: "high",
   })
   assert.deepStrictEqual(captured[1].agentOptions, {
     provider: "berget",
-    model: "zai-org/GLM-5.3-Flash",
+    model: DEEPSEEK_FLASH,
   })
-  // effort-only keeps the DeepSeek default provider+model, swaps only effort.
+  // effort-only keeps the class default provider+model (hands → GLM), swaps only effort.
   assert.deepStrictEqual(captured[2].agentOptions, {
     provider: "berget",
-    model: DEEPSEEK_FLASH,
+    model: GLM_DECKHAND,
     reasoningEffort: "medium",
   })
+  dispose()
+})
+
+// ── Explicit-override trace: deviations from the role default are observable,
+//    never refused ─────────────────────────────────────────────────────────────
+
+test("explicit-override trace: a non-default model notes the deviation on the result line and never refuses", async () => {
+  const captured = []
+  const { byName, dispose } = collectTools(baseCtx({ subagents: makeSubagents(captured) }))
+  const out = await byName.helm_dispatch.execute(
+    { intent: "override trace", coordinators: JSON.stringify([
+      { taskBrief: "bench-model hands", role: "hands", model: "berget/foo-monitor-model" },
+      { taskBrief: "bar-model bosun", role: "bosun", model: "bar/baz-model", reasoningEffort: "high" },
+    ]) },
+    exec(HELM_SESSION),
+  )
+  assert.strictEqual(captured.length, 2, "explicit overrides never refuse a dispatch")
+  assert.match(out, /explicit override \(default zai-org\/GLM-5\.3-Flash @ low\)/,
+    "the hands child's deviation from the GLM deckhand default is noted")
+  assert.match(out, /explicit override \(default deepseek-ai\/DeepSeek-V4\.1-Flash-1214 @ medium\)/,
+    "the bosun child's deviation from the DeepSeek coordinator default is noted")
+  dispose()
+})
+
+test("explicit-override trace: role-default routes carry no note; re-passing the identical default stays quiet", async () => {
+  const captured = []
+  const { byName, dispose } = collectTools(baseCtx({ subagents: makeSubagents(captured) }))
+  const out = await byName.helm_dispatch.execute(
+    { intent: "quiet routes", coordinators: JSON.stringify([
+      { taskBrief: "default hands", role: "hands" },
+      { taskBrief: "default bosun", role: "bosun" },
+    ]) },
+    exec(HELM_SESSION),
+  )
+  assert.strictEqual(captured.length, 2)
+  assert.ok(!out.includes("explicit override"), "a role-default route traces no override note")
   dispose()
 })
 
