@@ -539,3 +539,41 @@ test("degenerate edge (legacy row AND no sessionQuery): loud warn, deny mask min
 function resumesWithoutSetup(sessionId) {
   return resumeSetupCalls.filter((s) => s.resumeSessionId === sessionId && !s.hadSetup).length
 }
+
+
+test("peer routing follows spawner provider after explicit routes", async () => {
+  for (const [provider, model] of [["github-copilot","claude-sonnet-5.5"],["berget","deepseek-ai/DeepSeek-V4.1-Flash-1214"]]) {
+    helmAgent.model = {current: () => ({provider, model:"parent-model"})}
+    const n=createdLog.length
+    await call("hive_peer_spawn",{brief:"provider route",name:`provider-${provider}`},helmAgent)
+    assert.deepEqual(createdLog[n].options,{provider,model,reasoningEffort:"medium"})
+  }
+  helmAgent.model = {current: () => ({provider:"github-copilot",model:"parent-model"})}
+  const n=createdLog.length
+  await call("hive_peer_spawn",{brief:"explicit route",name:"provider-explicit",model:"other/custom"},helmAgent)
+  assert.deepEqual(createdLog[n].options,{provider:"other",model:"custom"})
+  delete helmAgent.model
+})
+
+
+test("peer routing reads the optional configured role route service", async () => {
+  const { mergeRoleRoutes } = await import("@hive/dsh-helm/role-routes")
+  const dispose = ctx.provide("helmRoleRoutes", mergeRoleRoutes({"github-copilot":{coordinator:"github-copilot/custom@high"}}))
+  try {
+    helmAgent.options = {provider:"github-copilot"}
+    const n=createdLog.length
+    await call("hive_peer_spawn",{brief:"configured",name:"provider-configured"},helmAgent)
+    assert.deepEqual(createdLog[n].options,{provider:"github-copilot",model:"custom",reasoningEffort:"high"})
+  } finally { delete helmAgent.options; dispose() }
+})
+
+
+test("peer capability environment route beats provider fallback", async () => {
+  helmAgent.options = {provider:"github-copilot"}
+  process.env.HIVE_MODEL_PEER_PROVIDER_ENV = "env-provider/env-model"
+  try {
+    const n=createdLog.length
+    await call("hive_peer_spawn",{brief:"env route",name:"provider-env"},helmAgent)
+    assert.deepEqual(createdLog[n].options,{provider:"env-provider",model:"env-model"})
+  } finally { delete helmAgent.options; delete process.env.HIVE_MODEL_PEER_PROVIDER_ENV }
+})

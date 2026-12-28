@@ -106,6 +106,7 @@ import { handoverChecklist, formatHandoverAdvisory } from "./lib/handover.js"
 // FACE is type-only (declare-module augmentation via import type below), so
 // no runtime dsh specifier appears in this module.
 import { isRolePreset } from "@hive/dsh-helm/roles"
+import { mergeRoleRoutes, providerOfAgent, type RoleRoutes } from "@hive/dsh-helm/role-routes"
 import type {} from "@deepseek-ai/dsh-agent-preset-registry"
 // The hivemind/message event face (the peer-mail wake listener types against
 // it) — type-only: the runtime service is read through optionalService.
@@ -2884,23 +2885,24 @@ export class Evolution extends Service {
             if (args.model !== undefined && String(args.model).trim() === "") {
               throw new Error(`helm_peer_spawn: empty model override — pass "<provider>/<model-id>" or a bare "<model-id>"`)
             }
-            // WI-124 — the inherit fix (live finding: peer/wi122-closeout):
-            // `inherit` resolved to NOTHING here and agents.create mints a
-            // session with no model route — its first turn fails. The
-            // peer pseudo-capability (peer/<mail>) carries no tier/env, so
-            // resolveModelRoute returns undefined for the omit-model call —
-            // which is the NORMAL Helmsman call. When no layer contributes,
-            // fall back to the HOST's agent default (agentDefaultModel
-            // .currentSelection() — the route a plain new session gets) and
-            // pass it EXPLICITLY as agentOptions; when even that yields
-            // nothing (no default configured), refuse LOUDLY before anything
-            // is spawned — a peer that cannot take its first turn is a
-            // dead session and a taken mail name.
+            // Existing explicit/env/tier resolution stays first. If it yields
+            // nothing, prefer a known spawner-provider coordinator route, then
+            // the host default; refuse before minting an unrouted session.
             let route = resolveModelRoute({
               capabilityId: `peer/${mail}`,
               callModel: args.model ? String(args.model) : undefined,
               table: this.modelRoutes,
             })
+            let anchorEffort: string | undefined
+            if (route === undefined) {
+              const provider = providerOfAgent(exec.agent)
+              const routes = optionalService<RoleRoutes>(this.ctx, "helmRoleRoutes") ?? mergeRoleRoutes()
+              if (provider && Object.hasOwn(routes, provider)) {
+                const selected = routes[provider].coordinator
+                route = { provider: selected.provider, model: selected.model, source: "provider-anchor" }
+                anchorEffort = selected.reasoningEffort
+              }
+            }
             if (route === undefined) {
               const defaulted = optionalService<{ currentSelection?: () => { provider?: string; model?: string } | null }>(
                 this.ctx,
@@ -2922,7 +2924,7 @@ export class Evolution extends Service {
             }
             const agentOptions = route
               ? route.provider !== undefined
-                ? { provider: route.provider, model: route.model }
+                ? { provider: route.provider, model: route.model, ...(anchorEffort ? { reasoningEffort: anchorEffort } : {}) }
                 : { model: route.model }
               : undefined
             const routeLabel = route ? `${route.provider ? `${route.provider}/` : ""}${route.model} (${route.source})` : "inherit"

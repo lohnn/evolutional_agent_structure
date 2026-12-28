@@ -68,6 +68,7 @@ export type ModelRouteSource =
   // turn failed (live: peer/wi122-closeout) — the peer-spawn site now falls
   // back to this and labels it honestly.
   | "agent-default"
+  | "provider-anchor"
 
 export interface ResolvedModelRoute {
   provider?: string

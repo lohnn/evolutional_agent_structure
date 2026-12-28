@@ -27,8 +27,8 @@
  *
  * Model routing: each child's LLM route rides `agentOptions`
  * {provider, model, reasoningEffort} — the per-child override the runtime
- * merges over the parent's options. Static defaults: bosun targets ride the
- * DeepSeek coordinator route, hands targets the GLM deckhand route; an
+ * merges over the parent's options. Defaults follow the dispatching agent's
+ * provider and target role; an
  * explicit model/reasoningEffort override is never refused (a deviation from
  * the role's default route is noted on the dispatch result line). The Berget
  * System One decision API (scratch/helm-spike/decision-router.ts) can drive
@@ -46,6 +46,7 @@ import { defineTool } from "@deepseek-ai/dsh-tools"
 import type { ContentBlock } from "@deepseek-ai/dsh-llm"
 import type { SubagentRuntime, SubagentActivation } from "@deepseek-ai/dsh-subagent"
 import { resolveDispatchTarget, defaultRouteClassFor } from "./roles.js"
+import { mergeRoleRoutes, providerOfAgent, type ModelRoute } from "./role-routes.js"
 
 declare module "@deepseek-ai/cordis" {
   interface Context {
@@ -70,31 +71,6 @@ const num = (description: string) => ({ type: "number", description } as const)
 
 // ── Model routing (static defaults; decision API can override later) ─────────
 
-interface ModelRoute {
-  provider: string
-  model: string
-  reasoningEffort?: string
-}
-
-// Route defaults (WI-137: DeepSeek bosuns with GLM deckhands): the bosun
-// (coordinator) tier stays on DeepSeek V4.1 Flash at medium reasoning
-// effort; the hands (worker) tier runs the GLM deckhand route —
-// zai-org/GLM-5.3-Flash at low effort — both on the berget provider.
-// Explicit per-child model/reasoningEffort overrides always win below and
-// are never refused; the dispatch result only NOTES when the effective
-// route deviates from the target's role default.
-const DEFAULT_COORDINATOR_ROUTE: ModelRoute = {
-  provider: "berget",
-  model: "deepseek-ai/DeepSeek-V4.1-Flash-1214",
-  reasoningEffort: "medium",
-}
-
-const DEFAULT_WORKER_ROUTE: ModelRoute = {
-  provider: "berget",
-  model: "zai-org/GLM-5.3-Flash",
-  reasoningEffort: "low",
-}
-
 const BACKEND_PROVIDER = "spawn" // dsh-subagent-spawn-in-process default providerName
 
 /** Dispatch-time model override → AgentOptions for the child. */
@@ -109,7 +85,9 @@ function routeToAgentOptions(route: ModelRoute | undefined): Record<string, unkn
 
 // ── apply ────────────────────────────────────────────────────────────────────
 
-export function apply(ctx: HelmCtx) {
+export function apply(ctx: HelmCtx, config: { roleRoutes?: unknown } = {}) {
+  const roleRoutes = mergeRoleRoutes(config.roleRoutes)
+  const disposeRoutes = typeof ctx.provide === "function" ? ctx.provide("helmRoleRoutes" as never, roleRoutes as never) : undefined
   const log = (level: "info" | "warn" | "error", msg: string, extra?: Record<string, unknown>) =>
     ctx.logger?.[level]?.(msg, extra)
 
@@ -173,7 +151,7 @@ export function apply(ctx: HelmCtx) {
         "Returns immediately with each child's durable session id (childId), target preset, and model route. " +
         "Children keep working in the background; their completion notice arrives as a message. " +
         "Steer with helm_prompt, collect with helm_collect, stop with helm_cancel. " +
-        "Model routing: coordinators (bosun) default to the DeepSeek route and hands defaults to the GLM deckhand route; " +
+        "Model routing: role defaults follow the dispatching session provider (unknown providers use Berget); " +
         "give an explicit model/reasoningEffort override or omit for the role's default route — explicit overrides are " +
         "never refused; the child's result line notes when the effective route deviates from the role default.",
       parameters: {
@@ -280,12 +258,10 @@ export function apply(ctx: HelmCtx) {
         for (const [i, spec] of specs.entries()) {
           const target = targets[i].target
           try {
-            // Route: derive from the resolved TARGET only (§5.1) — hands
-            // defaults to the GLM deckhand worker route, every other target
-            // to the DeepSeek coordinator route. An explicit per-child
-            // model/reasoningEffort still overrides the route below.
-            const defaultRoute =
-              defaultRouteClassFor(target) === "worker" ? DEFAULT_WORKER_ROUTE : DEFAULT_COORDINATOR_ROUTE
+            const provider = providerOfAgent(parent)
+            const known = provider !== undefined && Object.hasOwn(roleRoutes, provider)
+            const anchorNote = known ? ` · provider anchor: ${provider}` : ` · provider anchor: unknown (${provider ?? "unavailable"}) → berget default block`
+            const defaultRoute = roleRoutes[known ? provider! : "berget"][defaultRouteClassFor(target)]
             const defaultAgentOptions = routeToAgentOptions(defaultRoute)
             let childRoute: Record<string, unknown> | undefined = defaultAgentOptions
             if (spec.model) {
@@ -344,6 +320,7 @@ export function apply(ctx: HelmCtx) {
               preset: target,
               model: childRoute,
               overrideNote,
+              anchorNote,
             })
             log("info", "[helm_dispatch] role child started", {
               childId: activation.childId,
@@ -362,7 +339,7 @@ export function apply(ctx: HelmCtx) {
           ...results.map((r) =>
             r.error
               ? `- FAILED (${r.label}): ${r.error}`
-              : `- ${r.name ?? "?"} — childId ${r.childId} · preset ${r.preset}${r.model ? ` · route ${JSON.stringify(r.model)}` : ""}${r.overrideNote ?? ""} · "${r.label}"`,
+              : `- ${r.name ?? "?"} — childId ${r.childId} · preset ${r.preset}${r.model ? ` · route ${JSON.stringify(r.model)}` : ""}${r.overrideNote ?? ""}${r.anchorNote ?? ""} · "${r.label}"`,
           ),
           "",
           "Steer with helm_prompt(childId, text); check with helm_status; collect with helm_collect(childId).",
@@ -525,6 +502,7 @@ export function apply(ctx: HelmCtx) {
   const disposers = registrations.map((def) => ctx.tools.register(def))
   return () => {
     for (const d of disposers) d()
+    disposeRoutes?.()
     // Release every live activation this instance owns.
     for (const [, entry] of registry) {
       void entry.activation.dispose().catch(() => {})

@@ -456,3 +456,63 @@ test("helm_collect returns the child's settled output", async () => {
   assert.match(result, /done/)
   dispose()
 })
+
+
+test("provider anchored routes, overrides, and unknown fallbacks", async () => {
+  for (const [caller, args, expected] of [
+    ["helmsman", {}, {provider:"github-copilot",model:"claude-sonnet-5.5",reasoningEffort:"medium"}],
+    ["bosun", {workerDefault:true}, {provider:"github-copilot",model:"gpt-6.1-terra",reasoningEffort:"low"}],
+  ]) {
+    const captured = []
+    const {byName, dispose} = collectTools(baseCtx({subagents: makeSubagents(captured), agentPresets: makePresets({callerPreset:caller})}))
+    const e = exec("caller"); e.agent.options = {provider:"berget"}; e.agent.model = {current: () => ({provider:"github-copilot",model:"selected"})}
+    const out = await byName.helm_dispatch.execute({intent:"provider", ...args}, e)
+    assert.deepEqual(captured[0].agentOptions, expected)
+    assert.match(out, /provider anchor: github-copilot/)
+    dispose()
+  }
+  for (const provider of ["unlisted", undefined, "berget"]) {
+    const captured = []
+    const {byName, dispose} = collectTools(baseCtx({subagents: makeSubagents(captured)}))
+    const e = exec("caller"); e.agent.options = {provider}
+    const out = await byName.helm_dispatch.execute({intent:"provider"}, e)
+    assert.equal(captured[0].agentOptions.provider, "berget")
+    assert.match(out, provider === "berget" ? /provider anchor: berget/ : /provider anchor: unknown .*berget default block/)
+    dispose()
+  }
+  const captured = []
+  const {byName, dispose} = collectTools(baseCtx({subagents: makeSubagents(captured)}))
+  const e = exec("caller"); e.agent.model = {current: () => ({provider:"github-copilot"})}
+  const out = await byName.helm_dispatch.execute({intent:"override", coordinators: JSON.stringify([{taskBrief:"a",model:"other/model",reasoningEffort:"high"}, {taskBrief:"b",reasoningEffort:"low"}])}, e)
+  assert.deepEqual(captured[0].agentOptions, {provider:"other",model:"model",reasoningEffort:"high"})
+  assert.equal(captured[1].agentOptions.reasoningEffort,"low")
+  assert.match(out, /explicit override \(default claude-sonnet-5\.5 @ medium\)/)
+  dispose()
+})
+
+test("profile role routes merge and reject invalid routes", async () => {
+  const { mergeRoleRoutes } = await import("../dist/role-routes.js")
+  const routes = mergeRoleRoutes({"github-copilot":{worker:"github-copilot/claude-haiku-5.5@medium"}})
+  assert.equal(routes["github-copilot"].worker.model,"claude-haiku-5.5")
+  assert.equal(routes["github-copilot"].coordinator.model,"claude-sonnet-5.5")
+  assert.throws(() => mergeRoleRoutes({"github-copilot":{worker:"bad"}}), /roleRoutes/)
+  assert.throws(() => mergeRoleRoutes({newprovider:{worker:"p/m@low"}}), /roleRoutes/)
+  const captured=[]; const ctx=baseCtx({subagents:makeSubagents(captured)})
+  const tools={}; ctx.tools={register: def => {tools[def.name]=def; return () => {}}}
+  const dispose=applyDefault(ctx,{roleRoutes:{"github-copilot":{worker:"github-copilot/claude-haiku-5.5@medium"}}})
+  const e=exec("caller"); e.agent.options={provider:"github-copilot"}
+  await tools.helm_dispatch.execute({intent:"configured",workerDefault:true},e)
+  assert.equal(captured[0].agentOptions.model,"claude-haiku-5.5")
+  dispose()
+})
+
+
+test("Cordis publishes configured route service for peer consumers", async () => {
+  const { Context } = await import("@deepseek-ai/cordis")
+  const ctx = new Context()
+  ctx.provide("tools", {register: () => () => {}})
+  ctx.provide("subagents", {})
+  ctx.plugin(applyDefault, {roleRoutes:{"github-copilot":{coordinator:"github-copilot/configured@high"}}})
+  await new Promise(resolve => setTimeout(resolve, 50))
+  assert.deepEqual(ctx.get("helmRoleRoutes")["github-copilot"].coordinator, {provider:"github-copilot",model:"configured",reasoningEffort:"high"})
+})
