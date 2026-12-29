@@ -1,6 +1,6 @@
 {
   "name": "dsh-quota-guardian",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": true,
   "description": "Quota-aware circuit breaker and durable resume queue for Berget (and provider) quota exhaustion.",
   "files": [
