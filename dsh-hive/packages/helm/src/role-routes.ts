@@ -7,7 +7,7 @@ export const BUILTIN_ROLE_ROUTES: RoleRoutes = {
   },
   "github-copilot": {
     coordinator: { provider: "github-copilot", model: "claude-sonnet-5.5", reasoningEffort: "medium" },
-    worker: { provider: "github-copilot", model: "gpt-6.1-terra", reasoningEffort: "low" },
+    worker: { provider: "github-copilot", model: "claude-haiku-5.5", reasoningEffort: "low" },
   },
 }
 

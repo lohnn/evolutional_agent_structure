@@ -461,7 +461,7 @@ test("helm_collect returns the child's settled output", async () => {
 test("provider anchored routes, overrides, and unknown fallbacks", async () => {
   for (const [caller, args, expected] of [
     ["helmsman", {}, {provider:"github-copilot",model:"claude-sonnet-5.5",reasoningEffort:"medium"}],
-    ["bosun", {workerDefault:true}, {provider:"github-copilot",model:"gpt-6.1-terra",reasoningEffort:"low"}],
+    ["bosun", {workerDefault:true}, {provider:"github-copilot",model:"claude-haiku-5.5",reasoningEffort:"low"}],
   ]) {
     const captured = []
     const {byName, dispose} = collectTools(baseCtx({subagents: makeSubagents(captured), agentPresets: makePresets({callerPreset:caller})}))
