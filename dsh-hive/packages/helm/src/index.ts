@@ -83,6 +83,33 @@ function routeToAgentOptions(route: ModelRoute | undefined): Record<string, unkn
   }
 }
 
+/**
+ * Register the `helmRoleRoutes` service unless an enclosing scope already
+ * provides it. Never throws: a refused registration is logged, not fatal.
+ */
+export function provideRoleRoutesOnce(
+  ctx: unknown,
+  routes: unknown,
+  warn: (msg: string) => void = () => {},
+): (() => void) | undefined {
+  const c = ctx as { provide?: unknown; get?: unknown }
+  if (typeof c.provide !== "function") return undefined
+  try {
+    if (typeof c.get === "function" && (c.get as (n: string) => unknown).call(ctx, "helmRoleRoutes") !== undefined) {
+      return undefined
+    }
+  } catch {
+    // An unreadable service slot is treated as absent; provide decides below.
+  }
+  try {
+    const dispose = (c.provide as (n: string, v: unknown) => unknown).call(ctx, "helmRoleRoutes", routes)
+    return typeof dispose === "function" ? (dispose as () => void) : undefined
+  } catch (err) {
+    warn(`[helm] helmRoleRoutes already registered; keeping the existing service (${err instanceof Error ? err.message : String(err)})`)
+    return undefined
+  }
+}
+
 // ── apply ────────────────────────────────────────────────────────────────────
 
 export function apply(ctx: HelmCtx, config: { roleRoutes?: unknown } = {}) {
@@ -95,7 +122,12 @@ export function apply(ctx: HelmCtx, config: { roleRoutes?: unknown } = {}) {
     ctx.logger?.error?.(`[helm] roleRoutes config invalid: ${roleRoutesConfigError}`)
     roleRoutes = mergeRoleRoutes(undefined)
   }
-  const disposeRoutes = typeof ctx.provide === "function" ? ctx.provide("helmRoleRoutes" as never, roleRoutes as never) : undefined
+  // The profile composes helm globally AND the helmsman/bosun presets compose
+  // it again inside each agent scope. Cordis refuses a second registration of
+  // the same service name, which used to fail every preset-scoped instance
+  // (and with it the session). The first registration (the global one) is
+  // authoritative; nested instances keep their local routes for dispatch.
+  const disposeRoutes = provideRoleRoutesOnce(ctx, roleRoutes, (msg) => ctx.logger?.warn?.(msg))
   const log = (level: "info" | "warn" | "error", msg: string, extra?: Record<string, unknown>) =>
     ctx.logger?.[level]?.(msg, extra)
 

@@ -545,3 +545,19 @@ test("Cordis publishes configured route service for peer consumers", async () =>
   await new Promise(resolve => setTimeout(resolve, 50))
   assert.deepEqual(ctx.get("helmRoleRoutes")["github-copilot"].coordinator, {provider:"github-copilot",model:"configured",reasoningEffort:"high"})
 })
+
+test("nested helm instance (preset scope under the global one) does not re-register helmRoleRoutes", async () => {
+  const { Context } = await import("@deepseek-ai/cordis")
+  const root = new Context()
+  const registered = []
+  root.provide("tools", {register: (def) => { registered.push(def.name); return () => {} }})
+  root.provide("subagents", {})
+  root.plugin(applyDefault, {roleRoutes:{"github-copilot":{coordinator:"github-copilot/global@high"}}})
+  await new Promise(resolve => setTimeout(resolve, 50))
+  assert.equal(registered.length, 6)
+  // A preset-scoped include: a nested plugin composing helm again without config.
+  root.plugin({ name: "preset-scope", apply(scope) { scope.plugin(applyDefault) } })
+  await new Promise(resolve => setTimeout(resolve, 50))
+  assert.equal(registered.length, 12, "nested helm instance must finish apply and register its tools")
+  assert.deepEqual(root.get("helmRoleRoutes")["github-copilot"].coordinator, {provider:"github-copilot",model:"global",reasoningEffort:"high"})
+})
