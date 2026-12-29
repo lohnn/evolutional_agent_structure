@@ -139,12 +139,12 @@ function freshCtx() {
   return makeCtx();
 }
 
-test('plugin registers status/check routes and a quotaGuardian service', async () => {
+test('plugin registers status/check/override routes and a quotaGuardian service', async () => {
   const ctx = freshCtx();
   plugin.apply(ctx);
   await tick();
-  assert.equal(ctx._routes.length, 2);
-  assert.deepEqual(ctx._routes.map((r) => r.path).sort(), ['/api/quota-guardian/check', '/api/quota-guardian/status']);
+  assert.equal(ctx._routes.length, 3);
+  assert.deepEqual(ctx._routes.map((r) => r.path).sort(), ['/api/quota-guardian/check', '/api/quota-guardian/override', '/api/quota-guardian/status']);
   assert.equal(typeof ctx._provided.get('quotaGuardian')?.status, 'function');
   for (const d of ctx._disposers) d();
 });
@@ -390,7 +390,7 @@ test('routes register late via ctx.inject when webServer appears after apply', a
     ctx.get = ((orig) => (svc) => (svc === 'webServer' ? ws : orig(svc)))(ctx.get);
     assert.ok(webServerCb, 'ctx.inject wait registered');
     webServerCb.cb({ get: (svc) => (svc === 'webServer' ? ws : ctx.get(svc)) });
-    assert.deepEqual(registered.sort(), ['/api/quota-guardian/check', '/api/quota-guardian/status']);
+    assert.deepEqual(registered.sort(), ['/api/quota-guardian/check', '/api/quota-guardian/override', '/api/quota-guardian/status']);
     for (const d of ctx._disposers) d();
   }
 });

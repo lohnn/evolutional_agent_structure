@@ -220,3 +220,54 @@ canary resume as the only way to clear. `adapters.js` holds the Berget adapter
 (`not-implemented`). Older single-breaker state files migrate into bucket
 `berget`; `GET /api/quota-guardian/status` keeps its top-level fields for
 `berget` and adds `buckets`.
+
+## Copilot personal allowance and operator override
+
+### Pause policy
+
+The `github-copilot` bucket reads `GET https://api.github.com/copilot_internal/user`
+(`quota_snapshots.premium_interactions`, `quota_reset_date_utc`) with the GitHub
+OAuth token from the DSH credential record `llm-pi-ai/github-copilot` (read-only:
+never refreshed, written, logged or stored). The personal allowance is whatever
+`entitlement` the endpoint reports (an admin can change it), not a constant.
+
+When `remaining <= reserve` (`reserve = max(0, reserveFraction * entitlement)`,
+default fraction `0.01`) or an overage has already been counted, the bucket is
+**paused** with reason `allowance-spent`: the gated tool families (spawns,
+dispatches, resumes, scheduled runs) are queued as work pointers, exactly like a
+block. Paused is distinct from **blocked** (a real 429): a 429 keeps its
+Retry-After + canary recovery and is never lifted by an override. Manual operator
+chats are not gated.
+
+The endpoint is polled every 5 min while the bucket is paused or has queued work
+and every 15 min when idle (leader process only). A raised entitlement or a reset
+(`remaining > reserve` again) unpauses the bucket and releases the queue through
+the normal path: one canary, then gradual, each session once.
+
+If the endpoint cannot be read (no token, 401, network, unrecognized shape) the
+status says `allowance-unknown`: no new pause is created and no headroom is
+claimed; a bucket that was paused stays paused.
+
+Policy file (operator-owned, optional; absent or invalid means defaults, no env):
+`~/.dsh/quota-guardian-policy.json` -> `{"version":1,"copilot":{"reserveFraction":0.01}}`.
+
+### Operator override
+
+A grant lets a paused (allowance-spent) bucket through the gate while active.
+Stored in `~/.dsh/quota-guardian-override.json` (0600, versioned, atomic writes):
+`{id, bucket, scope, grantedAt, expiresAt}` with scope `{kind:'hours',hours}`,
+`{kind:'until-reset'}` or `{kind:'session',sessionId}`. Maximum 24 h; `until-reset`
+is `min(reset, 24h)`. Expiry is evaluated at every gate and status call; expired
+grants are pruned. Every grant, revoke and expiry appends a line (ids, bucket,
+scope kind, timestamps; no secrets or prompt text) to
+`~/.dsh/quota-guardian-audit.jsonl` (0600). Status lists active grants per bucket.
+
+Routes on `/api/quota-guardian/override`: `POST {bucket, scope}` grants,
+`DELETE ?id=` revokes, `GET` lists sanitized active grants. POST/DELETE require a
+browser `Origin` equal to `Host` (a request without `Origin`, such as an agent's
+`curl`, is rejected) and the header `x-quota-guardian-operator: 1`. There is
+deliberately no agent tool for this.
+
+**These are convenience fences, not a security boundary.** An agent with shell
+access can still write the override file directly. The audit trail and the grant
+visibility in status are the control.

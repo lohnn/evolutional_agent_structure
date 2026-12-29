@@ -152,6 +152,11 @@ export function emptyBucket(key = PRIMARY_BUCKET, now = Date.now()) {
     modelConstraints: {},
     hints: { retryAfterMs: null, resetAt: null, lastFailureAt: null },
     canaryFailures: 0,
+    // Personal-allowance state (provider adapters that expose one); null until
+    // the first poll. Distinct from `blocked` (a real 429): see applyAllowance.
+    allowance: null,
+    // Set when an allowance pause lifts: the next release is a canary.
+    canaryPending: false,
   }
 }
 
@@ -255,7 +260,128 @@ function normalizeBucket(raw, key, topLevel) {
   )
   out.consecutivePollFailures = Number.isFinite(out.consecutivePollFailures) ? out.consecutivePollFailures : 0
   out.canaryFailures = Number.isFinite(out.canaryFailures) ? out.canaryFailures : 0
+  out.allowance = out.allowance && typeof out.allowance === 'object' ? sanitizeAllowance(out.allowance) : null
+  out.canaryPending = out.canaryPending === true
   return out
+}
+
+// ── Personal allowance (pause policy) ────────────────────────────────────────
+// A bucket whose provider reports a personal allowance (Copilot premium
+// requests) is PAUSED — not blocked — once remaining <= reserve. Paused means
+// "park automated work until the allowance returns"; blocked means "the
+// provider said 429". The two never share a code path: a grant can lift a
+// pause, never a block.
+
+export const DEFAULT_RESERVE_FRACTION = 0.01
+
+const finiteOrNull = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null)
+
+/** Whitelist the persisted/public allowance record: numbers, booleans and short
+ *  category labels only — never text from a response body. */
+export function sanitizeAllowance(a) {
+  const src = a && typeof a === 'object' ? a : {}
+  return {
+    paused: src.paused === true,
+    known: src.known === true,
+    reason: typeof src.reason === 'string' ? src.reason.slice(0, 40) : null,
+    entitlement: finiteOrNull(src.entitlement),
+    used: finiteOrNull(src.used),
+    remaining: finiteOrNull(src.remaining),
+    reserve: finiteOrNull(src.reserve),
+    resetAt: finiteOrNull(src.resetAt),
+    overageCount: finiteOrNull(src.overageCount),
+    unlimited: src.unlimited === true,
+    errorCategory: typeof src.errorCategory === 'string' ? src.errorCategory.slice(0, 40) : null,
+    observedAt: finiteOrNull(src.observedAt),
+    lastOkAt: finiteOrNull(src.lastOkAt),
+  }
+}
+
+export function allowanceReserve(entitlement, reserveFraction = DEFAULT_RESERVE_FRACTION) {
+  const frac = typeof reserveFraction === 'number' && Number.isFinite(reserveFraction) && reserveFraction >= 0 && reserveFraction <= 1
+    ? reserveFraction : DEFAULT_RESERVE_FRACTION
+  return Math.max(0, frac * (finiteOrNull(entitlement) ?? 0))
+}
+
+export function isPaused(b) {
+  return !!(b && b.allowance && b.allowance.paused === true)
+}
+
+/** Allowance state label: 'paused' | 'ok' | 'allowance-unknown' | null (no allowance adapter). */
+export function allowanceState(b) {
+  const a = b && b.allowance
+  if (!a) return null
+  if (a.paused) return 'paused'
+  return a.known ? 'ok' : 'allowance-unknown'
+}
+
+/**
+ * Apply a normalized allowance snapshot ({ok, allowance:{entitlement,used,
+ * remaining,resetAt,overageCount,unlimited}}) to one bucket.
+ *  - remaining <= reserve, or overage already counted -> paused ('allowance-spent')
+ *  - headroom (or reset / raised entitlement) -> unpaused; the next release is a canary
+ *  - unreadable -> never claims headroom: unknown, and an existing pause STICKS
+ */
+export function applyAllowance(state, b, snap, now = Date.now(), policy = {}) {
+  const prev = b.allowance ? sanitizeAllowance(b.allowance) : sanitizeAllowance({})
+  const wasPaused = prev.paused
+  b.lastCheckAt = now
+  state.updatedAt = now
+  const al = snap && snap.ok === true && snap.allowance && typeof snap.allowance === 'object' ? snap.allowance : null
+  if (!al) {
+    b.allowance = {
+      ...prev,
+      paused: wasPaused,
+      known: false,
+      reason: wasPaused ? 'allowance-spent' : 'allowance-unknown',
+      errorCategory: typeof snap?.errorCategory === 'string' ? snap.errorCategory : 'poll-error',
+      observedAt: now,
+    }
+    return { paused: wasPaused, changed: false, known: false }
+  }
+  const entitlement = finiteOrNull(al.entitlement)
+  const used = finiteOrNull(al.used)
+  let remaining = finiteOrNull(al.remaining)
+  if (remaining === null && entitlement !== null && used !== null) remaining = Math.max(0, entitlement - used)
+  const unlimited = al.unlimited === true
+  const reserve = allowanceReserve(entitlement, policy.reserveFraction)
+  const overage = finiteOrNull(al.overageCount)
+  if (!unlimited && (entitlement === null || remaining === null)) {
+    // Parsed but not interpretable: same as unreadable.
+    return applyAllowance(state, b, { ok: false, errorCategory: 'bad-shape' }, now, policy)
+  }
+  const spent = !unlimited && (remaining <= reserve || (overage !== null && overage > 0))
+  b.allowance = {
+    paused: spent,
+    known: true,
+    reason: spent ? 'allowance-spent' : null,
+    entitlement, used, remaining, reserve,
+    resetAt: finiteOrNull(al.resetAt),
+    overageCount: overage,
+    unlimited,
+    errorCategory: null,
+    observedAt: now,
+    lastOkAt: now,
+  }
+  if (wasPaused && !spent) {
+    b.canaryPending = true
+    b.lastClearAt = now
+  }
+  if (!wasPaused && spent) b.canaryPending = false
+  return { paused: spent, changed: wasPaused !== spent, known: true }
+}
+
+/** Allowance poll cadence: 5 min while paused or holding queued work, 15 min idle. */
+export const ALLOWANCE_BUSY_POLL_MS = 5 * 60_000
+export const ALLOWANCE_IDLE_POLL_MS = 15 * 60_000
+
+export function allowanceDelayMs(state, b, now = Date.now()) {
+  const busy = isPaused(b) || pendingCount(state, b.key) > 0
+  let delay = busy ? ALLOWANCE_BUSY_POLL_MS : ALLOWANCE_IDLE_POLL_MS
+  const reset = b.allowance && b.allowance.resetAt
+  // A reset inside the delay is checked right after it happens.
+  if (isPaused(b) && typeof reset === 'number' && reset > now && reset - now < delay) delay = Math.max(5_000, reset - now + 2_000)
+  return delay
 }
 
 /** Clamp/normalize persisted state loaded from disk. A single-breaker (v1) file
@@ -392,6 +518,7 @@ export function clearBucket(state, b, now = Date.now()) {
   b.blocked = false
   b.pollBackoffLevel = 0
   b.canaryFailures = 0
+  b.canaryPending = false
   b.lastClearAt = now
   b.lastErrorCategory = null
   b.hints = { retryAfterMs: null, resetAt: null, lastFailureAt: b.hints?.lastFailureAt ?? null }
@@ -797,7 +924,7 @@ export function markFailed(state, key, errorCategory, now = Date.now()) {
  * Every known window must be unblocked, the status poll must be fresh and
  * healthy, and no predicted reset may still be in the past.
  */
-export function canRelease(state, now = Date.now(), { statusFreshMs = 2 * 15 * 60_000, bucket = null, canaryOnly = false } = {}) {
+export function canRelease(state, now = Date.now(), { statusFreshMs = 2 * 15 * 60_000, bucket = null, canaryOnly = false, paused = null } = {}) {
   const b = bucket && typeof bucket === 'object' ? bucket : getBucket(state, PRIMARY_BUCKET)
   const rows = state.queue.filter((q) => rowBucket(q) === b.key)
   if (!canaryOnly && b.blocked) return { ok: false, reason: 'windows-blocked' }
@@ -808,6 +935,8 @@ export function canRelease(state, now = Date.now(), { statusFreshMs = 2 * 15 * 6
       return { ok: false, reason: 'single-flight' }
     }
   }
+  // Allowance pause (opts.paused lets the host lift it under an operator grant).
+  if ((paused === null ? isPaused(b) : paused === true)) return { ok: false, reason: 'allowance-spent' }
   if (canaryOnly) {
     // No status endpoint: the ONLY way out of a block is a single canary resume
     // once the backoff timer is due. Unknown never means available.
@@ -815,7 +944,7 @@ export function canRelease(state, now = Date.now(), { statusFreshMs = 2 * 15 * 6
     if (b.blocked && !(typeof b.nextCheckAt === 'number' && b.nextCheckAt <= now)) return { ok: false, reason: 'backoff-pending' }
     const pending = rows.filter((q) => q.state === 'queued')
     if (pending.length === 0) return { ok: false, reason: 'nothing-pending' }
-    return { ok: true, reason: null, pending, canary: b.blocked === true }
+    return { ok: true, reason: null, pending, canary: b.blocked === true || b.canaryPending === true }
   }
   if (rows.length === 0) return { ok: false, reason: 'empty-queue' }
   if (b.status.ok !== true) return { ok: false, reason: 'status-not-ok' }
@@ -911,6 +1040,9 @@ export function publicBucketStatus(state, b, now = Date.now(), { canaryOnly = fa
     statusErrorCategory: b.status.errorCategory,
     statusObservedAt: b.status.observedAt,
     recovery: canaryOnly ? 'canary' : 'status',
+    gate: b.blocked === true ? 'blocked' : (isPaused(b) ? 'paused' : 'open'),
+    allowanceState: allowanceState(b),
+    allowance: b.allowance ? sanitizeAllowance(b.allowance) : null,
     canRelease: b.blocked ? false : canRelease(state, now, { statusFreshMs: Infinity, bucket: b, canaryOnly }).ok,
   }
 }

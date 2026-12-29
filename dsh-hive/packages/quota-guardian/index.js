@@ -80,7 +80,13 @@ import {
   acquireLeader,
   releaseLeader,
   LEADER_LEASE_MS,
+  applyAllowance,
+  allowanceDelayMs,
+  isPaused,
+  CLEAR_RELEASE_CHECK_MS,
+  DEFAULT_RESERVE_FRACTION,
 } from './core.js';
+import { createOverrideStore, readPolicy, grantCovers, bucketWideGrant, publicGrant } from './override.js';
 import { sanitizeErrorForLog } from './budgets.js';
 import { adapterFor } from './adapters.js';
 
@@ -96,6 +102,7 @@ const STATE_FILE = () => process.env.DSH_QUOTA_GUARDIAN_STATE || join(homedir(),
 const CRED_STATE_FILE = () => join(homedir(), '.dsh', 'berget-credentials.json');
 const STATUS_ROUTE = '/api/quota-guardian/status';
 const CHECK_ROUTE = '/api/quota-guardian/check';
+const OVERRIDE_ROUTE = '/api/quota-guardian/override';
 
 const CONTINUATION_TEXT =
   'Quota is available again. The previous attempt stopped because the model provider reported a quota/rate-limit error. ' +
@@ -222,6 +229,10 @@ export function apply(ctx) {
   const settledInflightKeys = new Set();
   // Last known bucket of each session (learned from failures and tool calls).
   const sessionBuckets = new Map();
+  // Optional injection seams (tests only; absent in production): { fetch, now, copilotTokens }.
+  const seams = () => { try { return ctx.get('quotaGuardianSeams') || {}; } catch { return {}; } };
+  const nowMs = () => { const n = seams().now; return typeof n === 'function' ? n() : Date.now(); };
+  const overrides = createOverrideStore({ clock: nowMs, lock: (path, op, fn) => withStateLock(path, op, fn) });
 
   // ── pre-flight tool gate (public tools/pre-execute waterfall) ──────────────
   const offPreExecute = ctx.on?.('tools/pre-execute', async (exec, next) => {
@@ -280,6 +291,12 @@ export function apply(ctx) {
     merged.pollBackoffLevel = Math.max(disk.pollBackoffLevel ?? 0, mine.pollBackoffLevel ?? 0);
     merged.canaryFailures = Math.max(disk.canaryFailures ?? 0, mine.canaryFailures ?? 0);
     merged.hints = mine.hints ?? disk.hints;
+    if (mine.allowance || disk.allowance) {
+      const mineA = mine.allowance, diskA = disk.allowance;
+      const useMine = mineA && (!diskA || (mineA.observedAt ?? 0) >= (diskA.observedAt ?? 0));
+      merged.allowance = useMine ? mineA : diskA;
+      merged.canaryPending = (useMine ? mine : disk).canaryPending === true;
+    }
     merged.status = mine.status && mine.status.observedAt >= (disk.status?.observedAt ?? 0) ? mine.status : disk.status;
     // model constraints: union, newest clear wins (a clear seen after the
     // latest block clears the constraint)
@@ -411,12 +428,45 @@ export function apply(ctx) {
     return null;
   }
 
+  /** Copilot GitHub-scoped token candidates from the DSH credential record
+   *  (read-only; never written/refreshed, never logged). `refresh` is the
+   *  long-lived GitHub OAuth token; `access` is a proxy token api.github.com
+   *  rejects, kept only as a last candidate. */
+  async function readCopilotTokens() {
+    const seam = seams().copilotTokens;
+    if (typeof seam === 'function') return seam();
+    try {
+      const credentials = ctx.get('credentials');
+      if (!credentials || typeof credentials.readRecord !== 'function') return [];
+      const record = await credentials.readRecord('llm-pi-ai/github-copilot');
+      const payload = record && record.kind === 'grant' && record.payload && typeof record.payload === 'object' ? record.payload : null;
+      if (!payload) return [];
+      return [payload.refresh, payload.access].filter((t, i, a) => typeof t === 'string' && t.length >= 10 && a.indexOf(t) === i);
+    } catch (e) {
+      log.warn?.('[dsh-quota-guardian] copilot credential read failed: %s', messageOf(e));
+      return [];
+    }
+  }
+
+  const hasAllowance = (b) => adapterFor(b.provider).allowance === true;
+
+  /** The Copilot bucket exists once a Copilot credential is readable (so the
+   *  pause is known before the first dispatch) or a call first targets it. */
+  async function ensureAllowanceBuckets(force = false) {
+    const key = bucketKeyFor('github-copilot');
+    if (state.buckets[key]) return false;
+    if (!force && (await readCopilotTokens()).length === 0) return false;
+    getBucket(state, key);
+    await save();
+    return true;
+  }
+
   /** Buckets worth looking at: blocked, or holding queued work. The primary
    *  bucket is always included on a forced check (manual Check now). */
   function activeBucketKeys({ force = false } = {}) {
     const keys = [];
     for (const [key, b] of Object.entries(state.buckets)) {
-      if (b.blocked || pendingCount(state, key) > 0 || (force && key === PRIMARY_BUCKET)) keys.push(key);
+      if (b.blocked || pendingCount(state, key) > 0 || hasAllowance(b) || (force && key === PRIMARY_BUCKET)) keys.push(key);
     }
     return keys;
   }
@@ -427,10 +477,32 @@ export function apply(ctx) {
   async function pollBucket(key) {
     let b = getBucket(state, key);
     const adapter = adapterFor(b.provider);
-    const snap = await adapter.poll({ bucket: b, tokenProvider: readToken });
-    const now = Date.now();
+    const s = seams();
+    const snap = await adapter.poll({
+      bucket: b,
+      tokenProvider: adapter.allowance ? readCopilotTokens : readToken,
+      ...(s.fetch ? { fetchImpl: s.fetch } : {}),
+      now: nowMs(),
+    });
+    const now = nowMs();
     // A concurrent save() may have swapped state.buckets: always re-read.
     b = getBucket(state, key);
+    if (adapter.allowance) {
+      const policy = (await readPolicy()).copilot;
+      b = getBucket(state, key);
+      const pendingBefore = isPaused(b);
+      const applied = applyAllowance(state, b, snap, now, policy);
+      b.status = { ...b.status, ok: snap?.ok === true, errorCategory: snap?.ok === true ? null : (snap?.errorCategory ?? 'poll-error'), observedAt: now };
+      b.consecutivePollFailures = snap?.ok === true ? 0 : b.consecutivePollFailures + 1;
+      if (typeof snap?.retryAfterMs === 'number' && snap.retryAfterMs > 0 && !b.blocked) b.hints.retryAfterMs = snap.retryAfterMs;
+      // A real 429 block keeps its own canary timer; otherwise the allowance
+      // cadence (5 min busy / 15 min idle) drives the next poll.
+      if (!b.blocked) {
+        b.nextCheckAt = now + allowanceDelayMs(state, b, now);
+        if (pendingBefore && !applied.paused && pendingCount(state, key) > 0) b.nextCheckAt = now + CLEAR_RELEASE_CHECK_MS;
+      }
+      return { ok: snap?.ok === true, errorCategory: snap?.ok === true ? null : snap?.errorCategory, paused: applied.paused, stillBlocked: WINDOWS.filter((w) => b.windows[w].blocked), bucket: key };
+    }
     if (adapter.canaryOnly) {
       b.lastCheckAt = now;
       b.status = { ...b.status, ok: false, errorCategory: snap?.errorCategory ?? 'no-status-endpoint', observedAt: now };
@@ -512,8 +584,10 @@ export function apply(ctx) {
     let due = null;
     for (const [key, b] of Object.entries(state.buckets)) {
       const pending = pendingCount(state, key) > 0;
-      if (!b.blocked && !pending) continue;
+      const alw = hasAllowance(b);
+      if (!b.blocked && !pending && !alw) continue;
       let d = b.nextCheckAt;
+      if ((d === null || d === undefined) && alw && !b.blocked) d = now + 1000;
       if (d === null || d === undefined) {
         d = b.blocked
           ? now + nextCheckDelayMs({ level: 0, resetAt: soonestBlockedReset(b, now), now, jitter: () => lastPollJitter })
@@ -522,6 +596,9 @@ export function apply(ctx) {
       // A cleared bucket with a pending queue: refresh the status on the next
       // tick and release (the timer body calls checkStatus + attemptRelease).
       if (!b.blocked && pending && d <= now) d = now + 60_000;
+      // Draining an allowance bucket: release ticks every minute (the endpoint
+      // itself is only hit when the bucket's own next check is due).
+      if (alw && !b.blocked && !isPaused(b) && pending) d = Math.min(d, now + CLEAR_RELEASE_CHECK_MS);
       if (due === null || d < due) due = d;
     }
     if (due === null) return;
@@ -756,9 +833,26 @@ export function apply(ctx) {
       if (sessionId && callerProvider) sessionBuckets.set(sessionId, bucketKeyFor(callerProvider));
       // Gate ONLY when a bucket this call would spend is blocked. Another
       // provider's block never stops it.
-      const blockedKey = targetBuckets(toolName, args, exec).find((k) => state.buckets[k] && state.buckets[k].blocked);
-      if (!blockedKey) return { kind: 'allow' };
-      const bucket = state.buckets[blockedKey];
+      const targets = targetBuckets(toolName, args, exec);
+      if (targets.includes(bucketKeyFor('github-copilot')) && !state.buckets[bucketKeyFor('github-copilot')]) {
+        // First sight of Copilot work: start tracking its allowance now.
+        if (await ensureAllowanceBuckets(true)) schedulePoll();
+      }
+      const blockedKey = targets.find((k) => state.buckets[k] && state.buckets[k].blocked);
+      let pausedKey = null;
+      if (!blockedKey) {
+        const pausedKeys = targets.filter((k) => state.buckets[k] && isPaused(state.buckets[k]));
+        if (pausedKeys.length > 0) {
+          // An active operator grant lets the paused bucket pass; a real 429
+          // block (above) is never lifted by a grant.
+          const grants = await overrides.list();
+          pausedKey = pausedKeys.find((k) => !grantCovers(grants, k, sessionId, nowMs())) ?? null;
+        }
+      }
+      const gateKey = blockedKey ?? pausedKey;
+      if (!gateKey) return { kind: 'allow' };
+      const paused = !blockedKey;
+      const bucket = state.buckets[gateKey];
       // Work reference: NEVER a prompt fragment. A prompt/brief/message text
       // is sensitive; the pointer carries only the tool name plus a short
       // stable hash of the argument set (no readable prompt content).
@@ -774,7 +868,7 @@ export function apply(ctx) {
       const now = Date.now();
       if (sessionId) {
         enqueueResume(state, {
-          sessionId, workRef, provider: providerOfBucketKey(blockedKey), bucket: blockedKey, errorCategory: 'quota-gated',
+          sessionId, workRef, provider: providerOfBucketKey(gateKey), bucket: gateKey, errorCategory: paused ? 'allowance-spent' : 'quota-gated',
           idempotencyKey: `gate:${toolName}:${workRef}`,
         }, now);
         await save();
@@ -788,12 +882,15 @@ export function apply(ctx) {
       const blockedWindows = WINDOWS.filter((w) => bucket.windows[w].blocked);
       const blockedModels = Object.keys(bucket.modelConstraints || {}).filter((m) => bucket.modelConstraints[m]?.blocked);
       const idempotencyKey = `gate:${toolName}:${workRef}`;
-      const reason =
-        `queued: quota-guardian parked this ${toolName} call while quota is blocked for ${blockedKey} (${[...blockedWindows, ...blockedModels].join(', ') || 'model constraint'}); ` +
+      const reason = paused
+        ? `queued: quota-guardian parked this ${toolName} call because the personal allowance for ${gateKey} is spent (paused); ` +
+          'no session was started; the pointer is in the durable queue and will resume automatically when the allowance resets or is raised ' +
+          '(status: GET /api/quota-guardian/status).'
+        : `queued: quota-guardian parked this ${toolName} call while quota is blocked for ${gateKey} (${[...blockedWindows, ...blockedModels].join(', ') || 'model constraint'}); ` +
         'no session was started; the pointer is in the durable queue and will resume automatically when quota allows ' +
         '(status: GET /api/quota-guardian/status).';
       gateQueue.push({ sessionId, workRef, toolName, idempotencyKey, at: now });
-      log.info?.('[dsh-quota-guardian] pre-flight gate queued %s for %s (bucket %s)', toolName, sessionId ?? 'unknown-session', blockedKey);
+      log.info?.('[dsh-quota-guardian] pre-flight gate queued %s for %s (bucket %s)', toolName, sessionId ?? 'unknown-session', gateKey);
       return { kind: 'deny', reason, info: { name: 'QuotaGuardianQueued', code: 'QUOTA_GUARD_QUEUED' } };
     } catch (e) {
       log.warn?.('[dsh-quota-guardian] pre-flight gate failed: %s', messageOf(e));
@@ -995,10 +1092,13 @@ export function apply(ctx) {
       let plan = null;
       let bucket = null;
       let lastReason = 'empty-queue';
+      // A bucket-wide operator grant lifts the allowance pause for release too.
+      const grants = keys.some((k) => isPaused(state.buckets[k])) ? await overrides.list() : [];
+      const pausedFor = (b) => isPaused(b) && !bucketWideGrant(grants, b.key, nowMs());
       for (const key of keys) {
         const b = state.buckets[key];
         const canaryOnly = adapterFor(b.provider).canaryOnly === true;
-        const gate = canRelease(state, now, { bucket: b, canaryOnly });
+        const gate = canRelease(state, now, { bucket: b, canaryOnly, paused: pausedFor(b) });
         if (gate.ok === false) {
           // A stale durable lease is reclaimable; a live one is respected.
           if (gate.reason === 'single-flight') {
@@ -1010,7 +1110,7 @@ export function apply(ctx) {
             continue;
           }
         }
-        const p = planRelease(state, { now, canaryBatch: 1, batch: 1, bucket: b, canaryOnly });
+        const p = planRelease(state, { now, canaryBatch: 1, batch: 1, bucket: b, canaryOnly, paused: pausedFor(b) });
         if (p.release.length === 0) { lastReason = p.reason; continue; }
         plan = p; bucket = b;
         break;
@@ -1076,6 +1176,7 @@ export function apply(ctx) {
           // Canary-only bucket: the resume going through is the ONLY availability
           // evidence it can have, so it clears the bucket.
           if (canaryOnly && getBucket(state, bucket.key).blocked) clearBucket(state, getBucket(state, bucket.key), Date.now());
+          if (getBucket(state, bucket.key).canaryPending) getBucket(state, bucket.key).canaryPending = false;
           state.inflight = null;
           settledInflightKeys.add(key);
           released.push({ key, sessionId: item.sessionId, via: outcome.resumedBy });
@@ -1158,6 +1259,21 @@ export function apply(ctx) {
 
   // ── HTTP surface (sanitized) ───────────────────────────────────────────────
 
+  /** Sanitized status plus per-bucket policy state and active operator grants.
+   *  Evaluating grants here prunes (and audits) expired ones. */
+  async function fullStatus() {
+    const now = nowMs();
+    const out = publicStatus(state, now, { canaryOnlyFor });
+    const grants = await overrides.list();
+    const policy = (await readPolicy()).copilot;
+    for (const [key, b] of Object.entries(out.buckets)) {
+      b.overrides = grants.filter((g) => g.bucket === key).map(publicGrant);
+      b.policy = b.allowanceState ? { state: b.allowanceState, reserveFraction: policy.reserveFraction ?? DEFAULT_RESERVE_FRACTION } : null;
+    }
+    out.overrides = grants.map(publicGrant);
+    return out;
+  }
+
   const canaryOnlyFor = (provider) => adapterFor(provider).canaryOnly === true;
 
   function json(res, status, payload) {
@@ -1187,6 +1303,31 @@ export function apply(ctx) {
   // apply-time probe saw no webServer). Probe now; if absent, park a
   // ctx.inject wait that fires whenever the service appears (the same pattern
   // dsh-berget-usage uses for providerUsage).
+  /** null when the request passes the operator fence, else the rejection reason. */
+  function operatorFence(headers) {
+    const h = headers || {};
+    const origin = h.origin;
+    if (!origin) return 'missing-origin';
+    let originHost;
+    try { originHost = new URL(origin).host.toLowerCase(); } catch { return 'cross-origin'; }
+    const host = String(h.host || '').toLowerCase();
+    if (!originHost || originHost !== host) return 'cross-origin';
+    if (String(h['x-quota-guardian-operator'] ?? '') !== '1') return 'missing-operator-header';
+    return null;
+  }
+
+  async function readJsonBody(req) {
+    if (req.body !== undefined && req.body !== null) {
+      return typeof req.body === 'string' ? JSON.parse(req.body) : req.body;
+    }
+    let text = '';
+    for await (const chunk of req) {
+      text += typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8');
+      if (text.length > 8192) throw new Error('body-too-large');
+    }
+    return JSON.parse(text || '{}');
+  }
+
   function registerRoutes(webServer) {
     if (!webServer || typeof webServer.register !== 'function') return false;
     ctx.effect(() => webServer.register({
@@ -1194,7 +1335,7 @@ export function apply(ctx) {
       path: STATUS_ROUTE,
       handler: async (req, res) => {
         await load();
-        json(res, 200, { ok: true, ...publicStatus(state, Date.now(), { canaryOnlyFor }) });
+        json(res, 200, { ok: true, ...(await fullStatus()) });
       },
     }), 'quota-guardian status route');
 
@@ -1221,23 +1362,69 @@ export function apply(ctx) {
           await load();
           const leader = await tryBecomeLeader();
           if (!leader) {
-            json(res, 200, { ok: true, checked: false, leader: false, reason: 'another-process-leads', ...publicStatus(state, Date.now(), { canaryOnlyFor }) });
+            json(res, 200, { ok: true, checked: false, leader: false, reason: 'another-process-leads', ...(await fullStatus()) });
             return;
           }
           const outcome = await checkStatus({ force: true });
           const released = await attemptRelease();
           if (!state.blocked) {
-            json(res, 200, { ok: true, checked: true, leader: true, blocked: false, released: released.released || [], ...publicStatus(state, Date.now(), { canaryOnlyFor }) });
+            json(res, 200, { ok: true, checked: true, leader: true, blocked: false, released: released.released || [], ...(await fullStatus()) });
             return;
           }
           schedulePoll();
-          json(res, 200, { ok: true, checked: true, leader: true, blocked: true, cleared: outcome.cleared || [], ...publicStatus(state, Date.now(), { canaryOnlyFor }) });
+          json(res, 200, { ok: true, checked: true, leader: true, blocked: true, cleared: outcome.cleared || [], ...(await fullStatus()) });
         } catch (e) {
           log.warn?.('[dsh-quota-guardian] check-now failed: %s', messageOf(e));
-          json(res, 200, { ok: false, errorCategory: 'check-failed', ...publicStatus(state, Date.now(), { canaryOnlyFor }) });
+          json(res, 200, { ok: false, errorCategory: 'check-failed', ...(await fullStatus()) });
         }
       },
     }), 'quota-guardian check-now route');
+
+    ctx.effect(() => webServer.register({
+      kind: 'exact',
+      path: OVERRIDE_ROUTE,
+      handler: async (req, res) => {
+        const method = (req.method || 'GET').toUpperCase();
+        if (method === 'GET') {
+          json(res, 200, { ok: true, grants: (await overrides.list()).map(publicGrant) });
+          return;
+        }
+        if (method !== 'POST' && method !== 'DELETE') {
+          json(res, 405, { ok: false, reason: 'method-not-allowed' });
+          return;
+        }
+        // Operator-only fence (a convenience, not a security boundary): a real
+        // browser Origin that equals Host, plus a marker header. A request with
+        // no Origin (an agent's curl) is rejected outright.
+        const fence = operatorFence(req.headers);
+        if (fence) {
+          json(res, 403, { ok: false, reason: fence });
+          return;
+        }
+        await load();
+        if (method === 'POST') {
+          let body;
+          try { body = await readJsonBody(req); } catch { json(res, 400, { ok: false, reason: 'bad-body' }); return; }
+          const scope = body && typeof body.scope === 'object' && body.scope
+            ? body.scope
+            : { kind: body?.kind, hours: body?.hours, sessionId: body?.sessionId };
+          const bucket = typeof body?.bucket === 'string' ? body.bucket : '';
+          const resetAt = state.buckets[bucket]?.allowance?.resetAt ?? null;
+          const result = await overrides.grant({ bucket, scope, resetAt });
+          if (!result.ok) { json(res, 400, { ok: false, reason: result.reason }); return; }
+          log.info?.('[dsh-quota-guardian] operator override granted (bucket=%s scope=%s)', bucket, result.grant.scope.kind);
+          schedulePoll();
+          attemptRelease().catch(() => {});
+          json(res, 200, { ok: true, grant: publicGrant(result.grant) });
+          return;
+        }
+        let id = '';
+        try { id = new URL(req.url || '', 'http://local').searchParams.get('id') || ''; } catch {}
+        if (!id) { json(res, 400, { ok: false, reason: 'missing-id' }); return; }
+        const result = await overrides.revoke(id);
+        json(res, result.ok ? 200 : 404, result.ok ? { ok: true } : { ok: false, reason: result.reason });
+      },
+    }), 'quota-guardian override route');
     return true;
   }
 
@@ -1258,7 +1445,7 @@ export function apply(ctx) {
   const service = {
     status: async () => {
       await load();
-      return publicStatus(state, Date.now(), { canaryOnlyFor });
+      return (await fullStatus());
     },
     checkNow: async () => {
       await load();
@@ -1266,17 +1453,17 @@ export function apply(ctx) {
       await load();
       const leader = await tryBecomeLeader();
       if (!leader) {
-        return { ok: true, checked: false, leader: false, reason: 'another-process-leads', released: [], status: publicStatus(state, Date.now(), { canaryOnlyFor }) };
+        return { ok: true, checked: false, leader: false, reason: 'another-process-leads', released: [], status: (await fullStatus()) };
       }
       const outcome = await checkStatus({ force: true });
       const release = await attemptRelease();
       schedulePoll();
-      return { ...outcome, ...release, leader: true, status: publicStatus(state, Date.now(), { canaryOnlyFor }) };
+      return { ...outcome, ...release, leader: true, status: (await fullStatus()) };
     },
     /** Test/ops seam: record a quota failure as if observed at the seam. */
     recordFailure: async (failure, meta = {}) => {
       const observed = await onQuotaFailure({ failure, provider: meta.provider, account: meta.account, sessionId: meta.sessionId });
-      return { observed, status: publicStatus(state, Date.now(), { canaryOnlyFor }) };
+      return { observed, status: (await fullStatus()) };
     },
     /** Test/ops seam: enqueue a resume pointer for an existing session. */
     enqueue: async (input) => {
@@ -1284,7 +1471,7 @@ export function apply(ctx) {
       const now = Date.now();
       const result = enqueueResume(state, input, now);
       await save();
-      return { ...result, status: publicStatus(state, Date.now(), { canaryOnlyFor }) };
+      return { ...result, status: (await fullStatus()) };
     },
   };
 
@@ -1305,7 +1492,8 @@ export function apply(ctx) {
     try {
       await load();
       await resolveMessageFactory();
-      if (Object.values(state.buckets).some((b) => b.blocked) || pendingCount(state) > 0) {
+      await ensureAllowanceBuckets();
+      if (Object.values(state.buckets).some((b) => b.blocked || hasAllowance(b)) || pendingCount(state) > 0) {
         // Restart with a block in force or a pending queue: schedule from
         // persisted state, never reset the queue or the reset prediction.
         schedulePoll();

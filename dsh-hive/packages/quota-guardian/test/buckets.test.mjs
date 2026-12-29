@@ -270,11 +270,11 @@ test('generic provider: a quota failure on the canary backs off and keeps the bu
   assert.equal(b.queuedCount, 1);
 });
 
-test('adapters: berget owns berget, copilot is a stub, everything else is generic', async () => {
+test('adapters: berget owns berget, copilot reads its allowance, everything else is generic', async () => {
   assert.equal(adapters.adapterFor('berget').id, 'berget');
   assert.equal(adapters.adapterFor('github-copilot').id, 'github-copilot');
   assert.equal(adapters.adapterFor('acme').id, 'generic');
-  assert.deepEqual(await adapters.adapterFor('github-copilot').poll({}), { ok: false, errorCategory: 'not-implemented' });
+  assert.deepEqual(await adapters.adapterFor('github-copilot').poll({}), { ok: false, errorCategory: 'no-token' });
   const g = await adapters.adapterFor('acme').poll({ bucket: { hints: { retryAfterMs: 5000 } } });
   assert.equal(g.ok, false);
   assert.equal(g.retryAfterMs, 5000);

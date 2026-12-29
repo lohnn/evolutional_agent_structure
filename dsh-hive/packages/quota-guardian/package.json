@@ -8,6 +8,7 @@
     "core.js",
     "budgets.js",
     "adapters.js",
+    "override.js",
     "cordis.patch.yml"
   ],
   "type": "module",
@@ -17,6 +18,7 @@
     "./core": "./core.js",
     "./budgets": "./budgets.js",
     "./adapters": "./adapters.js",
+    "./override": "./override.js",
     "./package.json": "./package.json"
   },
   "dsh": {
