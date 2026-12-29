@@ -67,6 +67,13 @@ import {
   planRelease,
   canRelease,
   publicStatus,
+  PRIMARY_BUCKET,
+  bucketKeyFor,
+  providerOfBucketKey,
+  getBucket,
+  rowBucket,
+  backoffBucket,
+  clearBucket,
   nextCheckDelayMs,
   soonestBlockedReset,
   windowHintFromError,
@@ -74,7 +81,8 @@ import {
   releaseLeader,
   LEADER_LEASE_MS,
 } from './core.js';
-import { fetchBudgets, sanitizeErrorForLog, sanitizeBudgets } from './budgets.js';
+import { sanitizeErrorForLog } from './budgets.js';
+import { adapterFor } from './adapters.js';
 
 export const name = 'dsh-quota-guardian';
 // Every service this plugin touches (credentials, webServer, agents, sessions)
@@ -212,6 +220,8 @@ export function apply(ctx) {
   // Keys whose durable inflight lease THIS process settled (done/failed). A
   // merge must not resurrect that lease from the shared file.
   const settledInflightKeys = new Set();
+  // Last known bucket of each session (learned from failures and tool calls).
+  const sessionBuckets = new Map();
 
   // ── pre-flight tool gate (public tools/pre-execute waterfall) ──────────────
   const offPreExecute = ctx.on?.('tools/pre-execute', async (exec, next) => {
@@ -225,6 +235,74 @@ export function apply(ctx) {
   /** Merge two normalized states: durable queue rows are unioned by key,
    *  terminal-done is sticky, and counters are max/most-recent. Used when a
    *  second process wrote the shared file since we loaded it. */
+  /** Merge two copies of ONE bucket's breaker record. */
+  function mergeBucket(disk, mine) {
+    const merged = { ...disk };
+    merged.windows = {};
+    const mineNewer = (mine.status?.observedAt ?? 0) >= (disk.status?.observedAt ?? 0);
+    for (const w of WINDOWS) {
+      const d = disk.windows[w], m = mine.windows[w];
+      // A clear observation is the newest fact for that window: once either
+      // process saw room, a stale copy from the other must not re-block it.
+      const clearedLater = (m.lastResetSeenAt ?? 0) > (d.lastResetSeenAt ?? 0) ||
+        (d.lastResetSeenAt ?? 0) > (m.lastResetSeenAt ?? 0);
+      let winner = clearedLater
+        ? ((m.lastResetSeenAt ?? 0) > (d.lastResetSeenAt ?? 0) ? m : d)
+        : (mineNewer ? m : d);
+      // A clear seen at or after the latest blockedAt is final: never re-block.
+      const clearedAt = Math.max(m.lastResetSeenAt ?? 0, d.lastResetSeenAt ?? 0);
+      const blockedAtLatest = Math.max(m.blockedAt ?? 0, d.blockedAt ?? 0);
+      const isCleared = clearedAt > 0 && clearedAt >= blockedAtLatest;
+      if (isCleared) winner = { ...winner, blocked: false };
+      // blockedAt is per block EPOCH: a stamp older than the last observed
+      // clear belongs to a block that already ended. Only stamps newer than the
+      // last clear compete for the min.
+      const epochStamps = [d.blockedAt, m.blockedAt].filter((t) => typeof t === 'number' && t > clearedAt);
+      const mergedBlockedAt = epochStamps.length > 0
+        ? Math.min(...epochStamps)
+        : [d.blockedAt, m.blockedAt].filter((t) => typeof t === 'number').reduce((a, b) => Math.max(a, b), null);
+      merged.windows[w] = {
+        ...d,
+        blocked: winner.blocked === true,
+        usedPercent: m.usedPercent ?? d.usedPercent,
+        resetAt: m.resetAt ?? d.resetAt,
+        blockedAt: mergedBlockedAt,
+        lastSuspectAt: Math.max(d.lastSuspectAt ?? 0, m.lastSuspectAt ?? 0) || null,
+        lastResetSeenAt: Math.max(d.lastResetSeenAt ?? 0, m.lastResetSeenAt ?? 0) || null,
+      };
+    }
+    merged.lastErrorCategory = mine.lastErrorCategory ?? disk.lastErrorCategory;
+    merged.lastBlockAt = Math.max(disk.lastBlockAt ?? 0, mine.lastBlockAt ?? 0) || null;
+    merged.lastClearAt = Math.max(disk.lastClearAt ?? 0, mine.lastClearAt ?? 0) || null;
+    merged.lastCheckAt = Math.max(disk.lastCheckAt ?? 0, mine.lastCheckAt ?? 0) || null;
+    merged.nextCheckAt = mine.nextCheckAt ?? disk.nextCheckAt;
+    merged.consecutivePollFailures = Math.max(disk.consecutivePollFailures ?? 0, mine.consecutivePollFailures ?? 0);
+    merged.pollBackoffLevel = Math.max(disk.pollBackoffLevel ?? 0, mine.pollBackoffLevel ?? 0);
+    merged.canaryFailures = Math.max(disk.canaryFailures ?? 0, mine.canaryFailures ?? 0);
+    merged.hints = mine.hints ?? disk.hints;
+    merged.status = mine.status && mine.status.observedAt >= (disk.status?.observedAt ?? 0) ? mine.status : disk.status;
+    // model constraints: union, newest clear wins (a clear seen after the
+    // latest block clears the constraint)
+    const models = { ...(disk.modelConstraints || {}) };
+    for (const [m, mineMc] of Object.entries(mine.modelConstraints || {})) {
+      const diskMc = models[m];
+      if (!diskMc) { models[m] = mineMc; continue; }
+      const cleared = Math.max(mineMc.lastResetSeenAt ?? 0, diskMc.lastResetSeenAt ?? 0);
+      const blockedAt = Math.max(mineMc.blockedAt ?? 0, diskMc.blockedAt ?? 0);
+      models[m] = {
+        ...diskMc,
+        ...mineMc,
+        blocked: cleared > 0 && cleared >= blockedAt ? false : (mineMc.blocked === true || diskMc.blocked === true),
+        lastResetSeenAt: cleared || null,
+      };
+    }
+    merged.modelConstraints = models;
+    // blocked is derived from the windows/models, never unioned.
+    merged.blocked = WINDOWS.some((w) => merged.windows[w].blocked) ||
+      Object.values(models).some((mc) => mc && mc.blocked === true);
+    return merged;
+  }
+
   function mergeState(disk, mine) {
     const merged = { ...disk };
     // sticky terminal state + newest row wins for a shared key
@@ -250,68 +328,14 @@ export function apply(ctx) {
     merged.queue = [...byKey.values()];
     merged.processedKeys = { ...disk.processedKeys, ...mine.processedKeys };
     for (const key of reopenedKeys) delete merged.processedKeys[key];
-    const mineNewer = (mine.status?.observedAt ?? 0) >= (disk.status?.observedAt ?? 0);
-    for (const w of WINDOWS) {
-      const d = disk.windows[w], m = mine.windows[w];
-      // A clear observation is the newest fact for that window: once either
-      // process saw room, a stale copy from the other must not re-block it.
-      const clearedLater = (m.lastResetSeenAt ?? 0) > (d.lastResetSeenAt ?? 0) ||
-        (d.lastResetSeenAt ?? 0) > (m.lastResetSeenAt ?? 0);
-      let winner = clearedLater
-        ? ((m.lastResetSeenAt ?? 0) > (d.lastResetSeenAt ?? 0) ? m : d)
-        : (mineNewer ? m : d);
-      // A clear seen at or after the latest blockedAt is final: never re-block.
-      const clearedAt = Math.max(m.lastResetSeenAt ?? 0, d.lastResetSeenAt ?? 0);
-      const blockedAtLatest = Math.max(m.blockedAt ?? 0, d.blockedAt ?? 0);
-      const isCleared = clearedAt > 0 && clearedAt >= blockedAtLatest;
-      if (isCleared) winner = { ...winner, blocked: false };
-      // blockedAt is per block EPOCH: a stamp older than the last observed
-      // clear belongs to a block that already ended. Taking the min across
-      // both copies let that stale stamp survive a re-block, so the clear
-      // seen after it kept counting as final and erased the new failure on
-      // save. Only stamps newer than the last clear compete for the min.
-      const epochStamps = [d.blockedAt, m.blockedAt].filter((t) => typeof t === 'number' && t > clearedAt);
-      const mergedBlockedAt = epochStamps.length > 0
-        ? Math.min(...epochStamps)
-        : [d.blockedAt, m.blockedAt].filter((t) => typeof t === 'number').reduce((a, b) => Math.max(a, b), null);
-      merged.windows[w] = {
-        ...d,
-        blocked: winner.blocked === true,
-        usedPercent: m.usedPercent ?? d.usedPercent,
-        resetAt: m.resetAt ?? d.resetAt,
-        blockedAt: mergedBlockedAt,
-        lastSuspectAt: Math.max(d.lastSuspectAt ?? 0, m.lastSuspectAt ?? 0) || null,
-        lastResetSeenAt: Math.max(d.lastResetSeenAt ?? 0, m.lastResetSeenAt ?? 0) || null,
-      };
+    // Breakers merge bucket by bucket: a clear in one process must survive the
+    // merge, and one bucket's facts never touch another's.
+    merged.buckets = {};
+    for (const key of new Set([...Object.keys(disk.buckets || {}), ...Object.keys(mine.buckets || {})])) {
+      const d = disk.buckets?.[key], m = mine.buckets?.[key];
+      merged.buckets[key] = d && m ? mergeBucket(d, m) : (m ?? d);
     }
-    // blocked is derived from the windows, never unioned: a clear observed by
-    // one process must survive the merge (unioning would re-open the breaker).
-    merged.blocked = WINDOWS.some((w) => merged.windows[w].blocked);
-    merged.lastErrorCategory = mine.lastErrorCategory ?? disk.lastErrorCategory;
-    merged.lastBlockAt = Math.max(disk.lastBlockAt ?? 0, mine.lastBlockAt ?? 0) || null;
-    merged.lastClearAt = Math.max(disk.lastClearAt ?? 0, mine.lastClearAt ?? 0) || null;
-    merged.lastCheckAt = Math.max(disk.lastCheckAt ?? 0, mine.lastCheckAt ?? 0) || null;
-    merged.nextCheckAt = mine.nextCheckAt ?? disk.nextCheckAt;
-    merged.consecutivePollFailures = Math.max(disk.consecutivePollFailures ?? 0, mine.consecutivePollFailures ?? 0);
-    merged.pollBackoffLevel = Math.max(disk.pollBackoffLevel ?? 0, mine.pollBackoffLevel ?? 0);
-    merged.status = mine.status && mine.status.observedAt >= (disk.status?.observedAt ?? 0) ? mine.status : disk.status;
-    merged.provider = mine.provider || disk.provider;
-    // model constraints: union, newest clear wins (a clear seen after the
-    // latest block clears the constraint)
-    const models = { ...(disk.modelConstraints || {}) };
-    for (const [m, mineMc] of Object.entries(mine.modelConstraints || {})) {
-      const diskMc = models[m];
-      if (!diskMc) { models[m] = mineMc; continue; }
-      const cleared = Math.max(mineMc.lastResetSeenAt ?? 0, diskMc.lastResetSeenAt ?? 0);
-      const blockedAt = Math.max(mineMc.blockedAt ?? 0, diskMc.blockedAt ?? 0);
-      models[m] = {
-        ...diskMc,
-        ...mineMc,
-        blocked: cleared > 0 && cleared >= blockedAt ? false : (mineMc.blocked === true || diskMc.blocked === true),
-        lastResetSeenAt: cleared || null,
-      };
-    }
-    merged.modelConstraints = models;
+    merged.primaryProvider = mine.primaryProvider || disk.primaryProvider;
     // inflight: mine is the in-progress in-memory view. A null `mine.inflight`
     // after a settled claim is a DELIBERATE release: only keep disk.inflight
     // when it is a different, newer, still-live lease (another process claimed
@@ -387,36 +411,66 @@ export function apply(ctx) {
     return null;
   }
 
+  /** Buckets worth looking at: blocked, or holding queued work. The primary
+   *  bucket is always included on a forced check (manual Check now). */
+  function activeBucketKeys({ force = false } = {}) {
+    const keys = [];
+    for (const [key, b] of Object.entries(state.buckets)) {
+      if (b.blocked || pendingCount(state, key) > 0 || (force && key === PRIMARY_BUCKET)) keys.push(key);
+    }
+    return keys;
+  }
+
+  /** Poll ONE bucket through its provider adapter and apply the result to that
+   *  bucket only. Canary-only adapters (no status endpoint) never invent
+   *  availability: the poll only records a hint, recovery is the canary. */
+  async function pollBucket(key) {
+    let b = getBucket(state, key);
+    const adapter = adapterFor(b.provider);
+    const snap = await adapter.poll({ bucket: b, tokenProvider: readToken });
+    const now = Date.now();
+    // A concurrent save() may have swapped state.buckets: always re-read.
+    b = getBucket(state, key);
+    if (adapter.canaryOnly) {
+      b.lastCheckAt = now;
+      b.status = { ...b.status, ok: false, errorCategory: snap?.errorCategory ?? 'no-status-endpoint', observedAt: now };
+      if (typeof snap?.retryAfterMs === 'number' && snap.retryAfterMs > 0) b.hints.retryAfterMs = snap.retryAfterMs;
+      return { ok: false, errorCategory: b.status.errorCategory, stillBlocked: WINDOWS.filter((w) => b.windows[w].blocked), bucket: key };
+    }
+    if (snap.ok) {
+      const applied = applyStatus(state, { ...snap, jitter: lastPollJitter }, now, { bucket: b });
+      return { ok: true, cleared: applied.cleared, stillBlocked: applied.stillBlocked, snapshot: snap, bucket: key };
+    }
+    const applied = applyStatus(state, { ok: false, errorCategory: snap.errorCategory, jitter: lastPollJitter }, now, { bucket: b });
+    if (snap.retryAfterMs) {
+      // Respect the status endpoint's own throttling, but never overshoot the cap.
+      b.nextCheckAt = now + Math.min(Math.max(snap.retryAfterMs, 60_000), 30 * 60_000);
+    }
+    return { ok: false, errorCategory: snap.errorCategory, stillBlocked: applied.stillBlocked, bucket: key };
+  }
+
   /**
-   * One status check against the budgets endpoint. Single-flight: concurrent
-   * callers (timer, manual Check now, release path) share one request.
+   * Status check across the active buckets. Single-flight: concurrent callers
+   * (timer, manual Check now, release path) share one pass. `dueOnly` (timer)
+   * skips buckets whose own next check is still in the future. The returned
+   * outcome is the primary bucket's (legacy shape) when it was polled.
    */
-  function checkStatus({ force = false } = {}) {
+  function checkStatus({ force = false, dueOnly = false } = {}) {
     if (pollInFlight) return pollInFlight;
     pollInFlight = (async () => {
       await load();
-      if (state.provider && state.provider !== 'berget') {
-        // No quota-status endpoint is known for this provider: fail closed and
-        // keep the breaker open rather than guessing a reset time.
-        const now = Date.now();
-        const applied = applyStatus(state, { ok: false, errorCategory: 'no-status-endpoint', jitter: lastPollJitter }, now);
-        await save();
-        return { ok: false, errorCategory: 'no-status-endpoint', stillBlocked: applied.stillBlocked };
-      }
-      const snap = await fetchBudgets({ tokenProvider: readToken });
-      const now = Date.now();
-      if (snap.ok) {
-        const applied = applyStatus(state, { ...snap, jitter: lastPollJitter }, now);
-        await save();
-        return { ok: true, cleared: applied.cleared, stillBlocked: applied.stillBlocked, snapshot: snap };
-      }
-      const applied = applyStatus(state, { ok: false, errorCategory: snap.errorCategory, jitter: lastPollJitter }, now);
-      if (snap.retryAfterMs) {
-        // Respect the status endpoint's own throttling, but never overshoot the cap.
-        state.nextCheckAt = now + Math.min(Math.max(snap.retryAfterMs, 60_000), 30 * 60_000);
+      const outcomes = {};
+      for (const key of activeBucketKeys({ force })) {
+        const b = getBucket(state, key);
+        if (dueOnly && key !== PRIMARY_BUCKET && typeof b.nextCheckAt === 'number' && b.nextCheckAt > Date.now() + 1000) continue;
+        try {
+          outcomes[key] = await pollBucket(key);
+        } catch (e) {
+          log.warn?.('[dsh-quota-guardian] bucket poll failed (%s): %s', key, messageOf(e));
+        }
       }
       await save();
-      return { ok: false, errorCategory: snap.errorCategory, stillBlocked: applied.stillBlocked };
+      return outcomes[PRIMARY_BUCKET] ?? { ok: false, errorCategory: 'not-polled', stillBlocked: [], buckets: outcomes };
     })().finally(() => {
       pollInFlight = null;
     });
@@ -450,22 +504,27 @@ export function apply(ctx) {
     if (stopped) return;
     if (pollTimer) clearTimeout(pollTimer);
     pollTimer = null;
-    const pending = pendingCount(state) > 0;
-    // Nothing to wait for when the breaker is closed AND the queue is empty.
+    // Nothing to wait for when EVERY bucket is closed AND the queue is empty.
     // A queued session whose breaker has cleared must still get a release
     // tick — stranding it was a LIVE bug observed 2026-12-26 (a queued session
     // sat while the breaker was open-closed in the same poll tick).
-    if (!state.blocked && !pending) return;
     const now = Date.now();
-    let due = state.nextCheckAt;
-    if (due === null || due === undefined) {
-      due = state.blocked
-        ? now + nextCheckDelayMs({ level: 0, resetAt: soonestBlockedReset(state, now), now, jitter: () => lastPollJitter })
-        : now + Math.min(30 * 60_000, Math.max(60_000, nextCheckDelayMs({ level: 6, now, jitter: () => lastPollJitter })));
+    let due = null;
+    for (const [key, b] of Object.entries(state.buckets)) {
+      const pending = pendingCount(state, key) > 0;
+      if (!b.blocked && !pending) continue;
+      let d = b.nextCheckAt;
+      if (d === null || d === undefined) {
+        d = b.blocked
+          ? now + nextCheckDelayMs({ level: 0, resetAt: soonestBlockedReset(b, now), now, jitter: () => lastPollJitter })
+          : now + Math.min(30 * 60_000, Math.max(60_000, nextCheckDelayMs({ level: 6, now, jitter: () => lastPollJitter })));
+      }
+      // A cleared bucket with a pending queue: refresh the status on the next
+      // tick and release (the timer body calls checkStatus + attemptRelease).
+      if (!b.blocked && pending && d <= now) d = now + 60_000;
+      if (due === null || d < due) due = d;
     }
-    // A cleared breaker with a pending queue: refresh the status on the next
-    // tick and release (the timer body calls checkStatus + attemptRelease).
-    if (!state.blocked && pending && due <= now) due = now + 60_000;
+    if (due === null) return;
     const delay = Math.max(0, due - now);
     pollTimer = setTimeout(async () => {
       pollTimer = null;
@@ -479,7 +538,7 @@ export function apply(ctx) {
           pollTimer.unref?.();
           return;
         }
-        await checkStatus();
+        await checkStatus({ dueOnly: true });
         await attemptRelease();
       } catch (e) {
         log.warn?.('[dsh-quota-guardian] poll failed: %s', messageOf(e));
@@ -492,18 +551,31 @@ export function apply(ctx) {
 
   async function onQuotaFailure(payload) {
     await load();
-    const { failure, provider, sessionId, windowHint, model, turn, step } = payload;
+    const { failure, sessionId, windowHint, model, turn, step } = payload;
     const cat = classifyFailure(failure);
     if (cat.kind !== 'quota') return false;
     const now = Date.now();
-    const opened = !state.blocked;
-    const hint = windowHint ?? windowHintFromError(failure);
+    // The failure belongs to the bucket of the provider/account that served the
+    // failing request — never to a global breaker.
+    const bucketKey = failureBucketKey(payload);
+    const provider = providerOfBucketKey(bucketKey);
+    const bucket = getBucket(state, bucketKey);
+    const opened = !bucket.blocked;
+    const adapter = adapterFor(provider);
+    const hints = adapter.hints(failure);
+    const hint = windowHint ?? hints.windowHint ?? windowHintFromError(failure);
     applyFailure(state, failure, now, {
+      bucket,
       windowHint: hint ?? null,
       model: model ?? null,
       jitter: () => lastPollJitter,
     });
-    if (provider) state.provider = provider;
+    bucket.hints = {
+      retryAfterMs: hints.retryAfterMs ?? bucket.hints?.retryAfterMs ?? null,
+      resetAt: hints.retryAfterMs ? now + hints.retryAfterMs : (bucket.hints?.resetAt ?? null),
+      lastFailureAt: now,
+    };
+    if (sessionId) sessionBuckets.set(sessionId, bucketKey);
     if (sessionId) {
       // A live failure event is a genuinely NEW failure even when this
       // session's resume pointer had already resumed (done): the old hard
@@ -530,6 +602,7 @@ export function apply(ctx) {
       const enq = enqueueResume(state, {
         sessionId,
         provider,
+        bucket: bucketKey,
         errorCategory: cat.category,
         turn: typeof turn === 'number' ? turn : null,
         step: typeof step === 'number' ? step : null,
@@ -552,13 +625,13 @@ export function apply(ctx) {
         log.info?.(
           '[dsh-quota-guardian] quota breaker OPEN (category=%s, queued=%d) — status poll in %ds',
           cat.category,
-          pendingCount(state),
-          Math.round(((state.nextCheckAt ?? now) - now) / 1000),
+          pendingCount(state, bucketKey),
+          Math.round(((bucket.nextCheckAt ?? now) - now) / 1000),
         );
       }
       schedulePoll();
     }
-    return true;
+    return { bucket: bucketKey };
   }
 
   // ── pre-flight gate (automated HELM work) ──────────────────────────────────
@@ -567,16 +640,125 @@ export function apply(ctx) {
   // 429 per session. User controls, memory, board, mail and inspection tools
   // are not gated.
 
-  const gateQueue = []; // in-memory pending gate intents (durable mirror in state.gateIntents is not needed: work is queued in the caller's intent)
+  const gateQueue = []; // in-memory pending gate intents
+
+  /** Provider of an agent object: current selection first, then live options
+   *  (mirrors packages/helm providerOfAgent). */
+  function providerOfAgent(agent) {
+    try {
+      const selected = agent?.model?.current?.()?.provider;
+      if (typeof selected === 'string' && selected.trim()) return selected.trim();
+    } catch {}
+    try {
+      const configured = agent?.options?.provider;
+      if (typeof configured === 'string' && configured.trim()) return configured.trim();
+    } catch {}
+    return undefined;
+  }
+
+  /** Bucket a failing request is charged to: the payload's own provider/account
+   *  (never a global default), else what this session was last seen on, else the
+   *  primary bucket (the legacy single-provider behaviour). */
+  function failureBucketKey(payload) {
+    const p = payload && typeof payload.provider === 'string' && payload.provider.trim() ? payload.provider : null;
+    const account = payload && (payload.account ?? payload.seatId);
+    if (p) return bucketKeyFor(p, account);
+    const known = payload && payload.sessionId ? sessionBuckets.get(String(payload.sessionId)) : null;
+    return known ?? PRIMARY_BUCKET;
+  }
+
+  /** Last known bucket of a session id, or null when unresolvable. */
+  function knownBucketOfSession(id) {
+    if (typeof id !== 'string' || !id) return null;
+    try {
+      const live = ctx.get('agents')?.get?.(id);
+      const p = providerOfAgent(live);
+      if (p) return bucketKeyFor(p);
+    } catch {}
+    if (sessionBuckets.has(id)) return sessionBuckets.get(id);
+    const row = state.queue.find((q) => q.sessionId === id);
+    return row ? rowBucket(row) : null;
+  }
+
+  // Tool families (both spellings each).
+  const DISPATCH_TOOLS = new Set([
+    'helm_dispatch', 'helm_crew_dispatch', 'hive_dispatch', 'helm_peer_spawn', 'hive_peer_spawn',
+    'subagent', 'subagent_spawn', 'subagent_fork', 'subagent_start', 'spawn_agent', 'agent_spawn',
+    'dispatch', 'capability_dispatch', 'schedule_run',
+  ]);
+  // tool -> argument naming the TARGET session
+  const SEND_TARGET_ARG = {
+    helm_prompt: 'childId', helm_resume: 'childId', helm_crew_send: 'session', hive_send: 'session',
+    helm_peer_message: 'peer', hive_peer_message: 'peer',
+  };
+  const SIGNAL_TOOLS = new Set(['hive_signal', 'helm_comms_signal']);
+
+  /** Provider of a `provider/model` route spec; a bare model id rides the caller's provider. */
+  function providerOfModelSpec(spec, callerProvider) {
+    if (typeof spec !== 'string' || !spec.trim()) return callerProvider;
+    const slash = spec.trim().indexOf('/');
+    return slash > 0 ? spec.trim().slice(0, slash) : callerProvider;
+  }
+
+  /**
+   * The bucket(s) the tool call will spend model quota on, or [] when the call
+   * is never gated (e.g. mail to a capability name). Mirrors the routing the
+   * HELM tools apply: explicit `model` / `coordinators[].model` first, otherwise
+   * the dispatching session's provider anchor (role presets only pick a model
+   * within that provider).
+   */
+  function targetBuckets(toolName, args, exec) {
+    const caller = providerOfAgent(exec && exec.agent);
+    const callerId = exec && exec.agent && (exec.agent.session?.id ?? exec.agent.id);
+    const callerBucket = caller
+      ? bucketKeyFor(caller)
+      : (callerId ? (knownBucketOfSession(String(callerId)) ?? PRIMARY_BUCKET) : PRIMARY_BUCKET);
+    const callerProvider = providerOfBucketKey(callerBucket);
+    if (DISPATCH_TOOLS.has(toolName)) {
+      const keys = new Set();
+      let specs = [];
+      if (typeof args.model === 'string') specs.push(args.model);
+      let coordinators = args.coordinators;
+      if (typeof coordinators === 'string') { try { coordinators = JSON.parse(coordinators); } catch { coordinators = null; } }
+      if (Array.isArray(coordinators)) {
+        for (const c of coordinators) specs.push(c && typeof c.model === 'string' ? c.model : undefined);
+      }
+      if (specs.length === 0) specs = [undefined];
+      for (const spec of specs) keys.add(bucketKeyFor(providerOfModelSpec(spec, callerProvider)));
+      return [...keys];
+    }
+    if (Object.hasOwn(SEND_TARGET_ARG, toolName)) {
+      const target = args[SEND_TARGET_ARG[toolName]];
+      const resolved = typeof target === 'string' ? knownBucketOfSession(target) : null;
+      // An unresolvable target (e.g. a peer mail name) falls back to the caller's provider.
+      return [resolved ?? callerBucket];
+    }
+    if (SIGNAL_TOOLS.has(toolName)) {
+      // Mail: only a SESSION recipient with a known provider is gated, by that
+      // session's bucket. A capability name (or any unresolved recipient) is a
+      // pointer drop, not model work, and is never gated.
+      const recipient = args.recipient;
+      const resolved = typeof recipient === 'string' ? knownBucketOfSession(recipient) : null;
+      return resolved ? [resolved] : [];
+    }
+    return [callerBucket];
+  }
+
   async function gateToolExecution(exec) {
     try {
       const toolName = exec && typeof exec.name === 'string' ? exec.name : '';
       if (!GATED_TOOLS.has(toolName)) return { kind: 'allow' };
       await load();
-      if (!state.blocked) return { kind: 'allow' };
       const agent = exec && exec.agent;
       const sessionId = agent && (agent.session?.id ?? agent.id) ? String(agent.session?.id ?? agent.id) : null;
       const args = exec && exec.arguments && typeof exec.arguments === 'object' ? exec.arguments : {};
+      const callerProvider = providerOfAgent(agent);
+      if (sessionId && callerProvider) sessionBuckets.set(sessionId, bucketKeyFor(callerProvider));
+      // Gate ONLY when a bucket this call would spend is blocked. Another
+      // provider's block never stops it.
+      const blockedKey = targetBuckets(toolName, args, exec).find((k) => state.buckets[k] && state.buckets[k].blocked);
+      if (!blockedKey) return { kind: 'allow' };
+      const bucket = state.buckets[blockedKey];
       // Work reference: NEVER a prompt fragment. A prompt/brief/message text
       // is sensitive; the pointer carries only the tool name plus a short
       // stable hash of the argument set (no readable prompt content).
@@ -592,25 +774,26 @@ export function apply(ctx) {
       const now = Date.now();
       if (sessionId) {
         enqueueResume(state, {
-          sessionId, workRef, provider: state.provider, errorCategory: 'quota-gated',
+          sessionId, workRef, provider: providerOfBucketKey(blockedKey), bucket: blockedKey, errorCategory: 'quota-gated',
           idempotencyKey: `gate:${toolName}:${workRef}`,
         }, now);
         await save();
+        schedulePoll();
       }
       // The gate is capacity scheduling, not a refusal: we record the intent
       // and deny the dispatch with a structured QUEUED receipt so the model
       // knows the work is parked (not failed) and will resume when quota
       // clears. The deny skips the tool body, so no session is spawned and no
       // 429 is spent.
-      const blockedWindows = WINDOWS.filter((w) => state.windows[w].blocked);
-      const blockedModels = Object.keys(state.modelConstraints || {}).filter((m) => state.modelConstraints[m]?.blocked);
+      const blockedWindows = WINDOWS.filter((w) => bucket.windows[w].blocked);
+      const blockedModels = Object.keys(bucket.modelConstraints || {}).filter((m) => bucket.modelConstraints[m]?.blocked);
       const idempotencyKey = `gate:${toolName}:${workRef}`;
       const reason =
-        `queued: quota-guardian parked this ${toolName} call while quota is blocked (${[...blockedWindows, ...blockedModels].join(', ') || 'model constraint'}); ` +
+        `queued: quota-guardian parked this ${toolName} call while quota is blocked for ${blockedKey} (${[...blockedWindows, ...blockedModels].join(', ') || 'model constraint'}); ` +
         'no session was started; the pointer is in the durable queue and will resume automatically when quota allows ' +
         '(status: GET /api/quota-guardian/status).';
       gateQueue.push({ sessionId, workRef, toolName, idempotencyKey, at: now });
-      log.info?.('[dsh-quota-guardian] pre-flight gate queued %s for %s', toolName, sessionId ?? 'unknown-session');
+      log.info?.('[dsh-quota-guardian] pre-flight gate queued %s for %s (bucket %s)', toolName, sessionId ?? 'unknown-session', blockedKey);
       return { kind: 'deny', reason, info: { name: 'QuotaGuardianQueued', code: 'QUOTA_GUARD_QUEUED' } };
     } catch (e) {
       log.warn?.('[dsh-quota-guardian] pre-flight gate failed: %s', messageOf(e));
@@ -663,6 +846,7 @@ export function apply(ctx) {
           await onQuotaFailure({
             failure,
             provider,
+            account: payload && payload.account,
             sessionId,
             model,
             turn: payload && typeof payload.turn === 'number' ? payload.turn : undefined,
@@ -675,7 +859,8 @@ export function apply(ctx) {
         // Confirmed block: the breaker is open after classification. Only then
         // do we veto the native retry budget. An unconfirmed quota error
         // (breaker not open) delegates normally.
-        veto = quotaFamily && state.blocked === true;
+        const failedBucket = state.buckets[failureBucketKey({ provider, sessionId, account: payload && payload.account })];
+        veto = quotaFamily && !!failedBucket && failedBucket.blocked === true;
       }
     } catch (e) {
       log.warn?.('[dsh-quota-guardian] request-error observer threw: %s', messageOf(e));
@@ -701,10 +886,10 @@ export function apply(ctx) {
       if (!reason || reason.kind !== 'error' || !reason.error) return;
       const sessionId = session && session.id ? String(session.id) : null;
       if (!sessionId) return;
-      const provider = (event.data && event.data.provider) || state.provider;
+      const provider = event.data && event.data.provider;
       const model = (event.data && event.data.model) || null;
       const turn = event.data && typeof event.data.turn === 'number' ? event.data.turn : undefined;
-      onQuotaFailure({ failure: reason.error, provider, sessionId, model, turn }).catch((e) => {
+      onQuotaFailure({ failure: reason.error, provider, account: event.data && event.data.account, sessionId, model, turn }).catch((e) => {
         log.warn?.('[dsh-quota-guardian] session/event observer failed: %s', messageOf(e));
       });
     } catch (e) {
@@ -804,19 +989,34 @@ export function apply(ctx) {
     releaseInFlight = true;
     try {
       const now = Date.now();
-      const gate = canRelease(state, now);
-      if (gate.ok === false) {
-        // A stale durable lease is reclaimable; a live one is respected.
-        if (gate.reason === 'single-flight') {
-          const live = state.inflight && state.inflight.expiresAt > now
-          if (live) return { released: [], reason: gate.reason }
-          state.inflight = null
-        } else {
-          return { released: [], reason: gate.reason }
+      // Pick the first bucket (primary first) whose own gate allows a release.
+      // Single-flight stays GLOBAL: one live claim anywhere blocks every bucket.
+      const keys = Object.keys(state.buckets).sort((a, b) => (a === PRIMARY_BUCKET ? -1 : b === PRIMARY_BUCKET ? 1 : 0));
+      let plan = null;
+      let bucket = null;
+      let lastReason = 'empty-queue';
+      for (const key of keys) {
+        const b = state.buckets[key];
+        const canaryOnly = adapterFor(b.provider).canaryOnly === true;
+        const gate = canRelease(state, now, { bucket: b, canaryOnly });
+        if (gate.ok === false) {
+          // A stale durable lease is reclaimable; a live one is respected.
+          if (gate.reason === 'single-flight') {
+            const live = state.inflight && state.inflight.expiresAt > now
+            if (live) return { released: [], reason: gate.reason }
+            state.inflight = null
+          } else {
+            if (lastReason === 'empty-queue' || key === PRIMARY_BUCKET) lastReason = gate.reason;
+            continue;
+          }
         }
+        const p = planRelease(state, { now, canaryBatch: 1, batch: 1, bucket: b, canaryOnly });
+        if (p.release.length === 0) { lastReason = p.reason; continue; }
+        plan = p; bucket = b;
+        break;
       }
-      const plan = planRelease(state, { now, canaryBatch: 1, batch: 1 });
-      if (plan.release.length === 0) return { released: [], reason: plan.reason };
+      if (!plan) return { released: [], reason: lastReason };
+      const canaryOnly = adapterFor(bucket.provider).canaryOnly === true;
       const released = [];
       for (const key of plan.release) {
         // Cross-process single-flight claim: take the durable inflight lease
@@ -873,6 +1073,9 @@ export function apply(ctx) {
         }
         if (outcome.ok) {
           markResumed(state, key, Date.now());
+          // Canary-only bucket: the resume going through is the ONLY availability
+          // evidence it can have, so it clears the bucket.
+          if (canaryOnly && getBucket(state, bucket.key).blocked) clearBucket(state, getBucket(state, bucket.key), Date.now());
           state.inflight = null;
           settledInflightKeys.add(key);
           released.push({ key, sessionId: item.sessionId, via: outcome.resumedBy });
@@ -886,8 +1089,11 @@ export function apply(ctx) {
           // Canary (or any resume) hit a quota error again: re-block and
           // back off. The session stays queued; the poller waits.
           applyFailure(state, { code: 'RATE_LIMIT', status: 429, providerRetryAfterMs: outcome.retryAfterMs ?? null }, Date.now(), {
+            bucket: getBucket(state, bucket.key),
             jitter: () => lastPollJitter,
           });
+          // A canary-only bucket backs off exponentially (never pulled in).
+          if (canaryOnly) backoffBucket(state, getBucket(state, bucket.key), Date.now(), { retryAfterMs: outcome.retryAfterMs, jitter: () => lastPollJitter });
           item.lastError = 'resume-quota';
           item.updatedAt = Date.now();
           state.inflight = null;
@@ -952,6 +1158,8 @@ export function apply(ctx) {
 
   // ── HTTP surface (sanitized) ───────────────────────────────────────────────
 
+  const canaryOnlyFor = (provider) => adapterFor(provider).canaryOnly === true;
+
   function json(res, status, payload) {
     res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
     res.end(JSON.stringify(payload));
@@ -986,7 +1194,7 @@ export function apply(ctx) {
       path: STATUS_ROUTE,
       handler: async (req, res) => {
         await load();
-        json(res, 200, { ok: true, ...publicStatus(state, Date.now()) });
+        json(res, 200, { ok: true, ...publicStatus(state, Date.now(), { canaryOnlyFor }) });
       },
     }), 'quota-guardian status route');
 
@@ -1013,20 +1221,20 @@ export function apply(ctx) {
           await load();
           const leader = await tryBecomeLeader();
           if (!leader) {
-            json(res, 200, { ok: true, checked: false, leader: false, reason: 'another-process-leads', ...publicStatus(state, Date.now()) });
+            json(res, 200, { ok: true, checked: false, leader: false, reason: 'another-process-leads', ...publicStatus(state, Date.now(), { canaryOnlyFor }) });
             return;
           }
           const outcome = await checkStatus({ force: true });
+          const released = await attemptRelease();
           if (!state.blocked) {
-            const released = await attemptRelease();
-            json(res, 200, { ok: true, checked: true, leader: true, blocked: false, released: released.released || [], ...publicStatus(state, Date.now()) });
+            json(res, 200, { ok: true, checked: true, leader: true, blocked: false, released: released.released || [], ...publicStatus(state, Date.now(), { canaryOnlyFor }) });
             return;
           }
           schedulePoll();
-          json(res, 200, { ok: true, checked: true, leader: true, blocked: true, cleared: outcome.cleared || [], ...publicStatus(state, Date.now()) });
+          json(res, 200, { ok: true, checked: true, leader: true, blocked: true, cleared: outcome.cleared || [], ...publicStatus(state, Date.now(), { canaryOnlyFor }) });
         } catch (e) {
           log.warn?.('[dsh-quota-guardian] check-now failed: %s', messageOf(e));
-          json(res, 200, { ok: false, errorCategory: 'check-failed', ...publicStatus(state, Date.now()) });
+          json(res, 200, { ok: false, errorCategory: 'check-failed', ...publicStatus(state, Date.now(), { canaryOnlyFor }) });
         }
       },
     }), 'quota-guardian check-now route');
@@ -1050,7 +1258,7 @@ export function apply(ctx) {
   const service = {
     status: async () => {
       await load();
-      return publicStatus(state, Date.now());
+      return publicStatus(state, Date.now(), { canaryOnlyFor });
     },
     checkNow: async () => {
       await load();
@@ -1058,17 +1266,17 @@ export function apply(ctx) {
       await load();
       const leader = await tryBecomeLeader();
       if (!leader) {
-        return { ok: true, checked: false, leader: false, reason: 'another-process-leads', released: [], status: publicStatus(state, Date.now()) };
+        return { ok: true, checked: false, leader: false, reason: 'another-process-leads', released: [], status: publicStatus(state, Date.now(), { canaryOnlyFor }) };
       }
       const outcome = await checkStatus({ force: true });
-      const release = state.blocked ? { released: [] } : await attemptRelease();
+      const release = await attemptRelease();
       schedulePoll();
-      return { ...outcome, ...release, leader: true, status: publicStatus(state, Date.now()) };
+      return { ...outcome, ...release, leader: true, status: publicStatus(state, Date.now(), { canaryOnlyFor }) };
     },
     /** Test/ops seam: record a quota failure as if observed at the seam. */
     recordFailure: async (failure, meta = {}) => {
-      const observed = await onQuotaFailure({ failure, provider: meta.provider, sessionId: meta.sessionId });
-      return { observed, status: publicStatus(state, Date.now()) };
+      const observed = await onQuotaFailure({ failure, provider: meta.provider, account: meta.account, sessionId: meta.sessionId });
+      return { observed, status: publicStatus(state, Date.now(), { canaryOnlyFor }) };
     },
     /** Test/ops seam: enqueue a resume pointer for an existing session. */
     enqueue: async (input) => {
@@ -1076,7 +1284,7 @@ export function apply(ctx) {
       const now = Date.now();
       const result = enqueueResume(state, input, now);
       await save();
-      return { ...result, status: publicStatus(state, Date.now()) };
+      return { ...result, status: publicStatus(state, Date.now(), { canaryOnlyFor }) };
     },
   };
 
@@ -1097,7 +1305,7 @@ export function apply(ctx) {
     try {
       await load();
       await resolveMessageFactory();
-      if (state.blocked || pendingCount(state) > 0) {
+      if (Object.values(state.buckets).some((b) => b.blocked) || pendingCount(state) > 0) {
         // Restart with a block in force or a pending queue: schedule from
         // persisted state, never reset the queue or the reset prediction.
         schedulePoll();

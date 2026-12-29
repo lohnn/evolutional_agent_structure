@@ -99,17 +99,41 @@ export function emptyWindow() {
   }
 }
 
-export function createState(now = Date.now()) {
+// ── Buckets ──────────────────────────────────────────────────────────────────
+// A bucket is one independently-gated quota pool: `provider[/account]`
+// (e.g. `berget`, `github-copilot`, `acme/team-a`). Each bucket owns its own
+// windows / modelConstraints / blocked flag / poll schedule. `account` is a
+// stable operator-visible id (a seat id or an operator alias) — never a token
+// or a hash of one.
+
+export const PRIMARY_BUCKET = 'berget'
+export const GENERIC_BUCKET = 'generic'
+
+function slug(value) {
+  if (typeof value !== 'string' && typeof value !== 'number') return ''
+  return String(value).trim().toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64)
+}
+
+/** `provider` or `provider/account`; an empty provider is the generic bucket. */
+export function bucketKeyFor(provider, account) {
+  const p = slug(provider) || GENERIC_BUCKET
+  const a = slug(account)
+  return a ? `${p}/${a}` : p
+}
+
+export function providerOfBucketKey(key) {
+  return typeof key === 'string' ? key.split('/')[0] : ''
+}
+
+/** Fresh breaker record for one bucket (flat shape shared with the legacy single breaker). */
+export function emptyBucket(key = PRIMARY_BUCKET, now = Date.now()) {
+  const provider = providerOfBucketKey(key) || PRIMARY_BUCKET
   return {
-    version: 1,
-    account: null,
-    provider: 'berget',
+    key,
+    provider,
+    account: key.includes('/') ? key.slice(key.indexOf('/') + 1) : null,
     blocked: false,
-    windows: {
-      daily: emptyWindow(),
-      weekly: emptyWindow(),
-      monthly: emptyWindow(),
-    },
+    windows: { daily: emptyWindow(), weekly: emptyWindow(), monthly: emptyWindow() },
     lastErrorCategory: null,
     lastBlockAt: null,
     lastClearAt: null,
@@ -125,39 +149,144 @@ export function createState(now = Date.now()) {
       tier: null,
       dailyResets: null,
     },
+    modelConstraints: {},
+    hints: { retryAfterMs: null, resetAt: null, lastFailureAt: null },
+    canaryFailures: 0,
+  }
+}
+
+// Flat keys that live on a bucket (and, for the primary bucket, are mirrored on
+// the state object as non-enumerable accessors so legacy consumers still work).
+const BREAKER_KEYS = [
+  'account', 'blocked', 'windows', 'lastErrorCategory', 'lastBlockAt', 'lastClearAt', 'lastCheckAt',
+  'nextCheckAt', 'consecutivePollFailures', 'pollBackoffLevel', 'status', 'modelConstraints',
+]
+
+function attachLegacy(state) {
+  const primary = () => {
+    if (!state.buckets) state.buckets = {}
+    if (!state.buckets[PRIMARY_BUCKET]) state.buckets[PRIMARY_BUCKET] = emptyBucket(PRIMARY_BUCKET)
+    return state.buckets[PRIMARY_BUCKET]
+  }
+  for (const k of BREAKER_KEYS) {
+    Object.defineProperty(state, k, {
+      enumerable: false, configurable: true,
+      get: () => primary()[k],
+      set: (v) => { primary()[k] = v },
+    })
+  }
+  Object.defineProperty(state, 'provider', {
+    enumerable: false, configurable: true,
+    get: () => state.primaryProvider || PRIMARY_BUCKET,
+    set: (v) => { if (typeof v === 'string' && v) state.primaryProvider = v },
+  })
+  // The persisted file carries a derived `blocked` (any bucket) for readers
+  // that predate buckets; it is ignored on load.
+  Object.defineProperty(state, 'toJSON', {
+    enumerable: false, configurable: true,
+    value: () => ({ ...state, blocked: anyBucketBlocked(state) }),
+  })
+  return state
+}
+
+function anyBucketBlocked(state) {
+  return Object.values(state.buckets || {}).some((b) => b && b.blocked === true)
+}
+
+/** The bucket a breaker function acts on: opts.bucket (record), else the primary. */
+function bucketFor(state, opts) {
+  if (opts && opts.bucket && typeof opts.bucket === 'object') return opts.bucket
+  return getBucket(state, PRIMARY_BUCKET)
+}
+
+export function getBucket(state, key, create = true) {
+  if (!state.buckets) state.buckets = {}
+  let b = state.buckets[key]
+  if (!b && create) {
+    b = emptyBucket(key)
+    state.buckets[key] = b
+  }
+  return b ?? null
+}
+
+export function createState(now = Date.now()) {
+  return attachLegacy({
+    version: 2,
+    primaryProvider: PRIMARY_BUCKET,
+    buckets: { [PRIMARY_BUCKET]: emptyBucket(PRIMARY_BUCKET, now) },
     queue: [],
     processedKeys: {},
-    modelConstraints: {},
     inflight: null,
     leader: null,
     createdAt: now,
     updatedAt: now,
-  }
+  })
 }
 
-/** Clamp/normalize persisted state loaded from disk. */
+function normalizeBucket(raw, key, topLevel) {
+  const base = emptyBucket(key)
+  const src = raw && typeof raw === 'object' ? raw : {}
+  const out = { ...base, ...src, key }
+  out.windows = {}
+  for (const w of WINDOWS) out.windows[w] = { ...emptyWindow(), ...(src.windows && src.windows[w]) }
+  out.status = { ...base.status, ...(src.status || {}) }
+  out.modelConstraints = src.modelConstraints && typeof src.modelConstraints === 'object' ? src.modelConstraints : {}
+  out.hints = { ...base.hints, ...(src.hints || {}) }
+  // Legacy flat fields present on the state object (a v1 file, or a hand-built
+  // object) overlay the bucket: this IS the single-breaker -> bucket migration.
+  if (topLevel) {
+    for (const k of BREAKER_KEYS) {
+      if (k === 'blocked' || k === 'account') continue
+      if (topLevel[k] !== undefined) out[k] = topLevel[k]
+    }
+    if (topLevel.windows) {
+      for (const w of WINDOWS) out.windows[w] = { ...emptyWindow(), ...topLevel.windows[w] }
+    }
+    out.status = { ...base.status, ...(topLevel.status || out.status) }
+    if (topLevel.account !== undefined) out.account = topLevel.account
+  }
+  out.modelConstraints = out.modelConstraints && typeof out.modelConstraints === 'object' ? out.modelConstraints : {}
+  // blocked is DERIVED: any blocked window or model constraint.
+  const anyModel = Object.values(out.modelConstraints).some((m) => m && m.blocked === true)
+  out.blocked = WINDOWS.some((w) => out.windows[w].blocked === true) || anyModel
+  out.pollBackoffLevel = Math.min(
+    Number.isFinite(out.pollBackoffLevel) && out.pollBackoffLevel > 0 ? Math.floor(out.pollBackoffLevel) : 0,
+    MAX_POLL_BACKOFF_LEVEL,
+  )
+  out.consecutivePollFailures = Number.isFinite(out.consecutivePollFailures) ? out.consecutivePollFailures : 0
+  out.canaryFailures = Number.isFinite(out.canaryFailures) ? out.canaryFailures : 0
+  return out
+}
+
+/** Clamp/normalize persisted state loaded from disk. A single-breaker (v1) file
+ *  migrates losslessly into bucket `berget`; its queue rows are bound to it. */
 export function normalizeState(raw, now = Date.now()) {
   const base = createState(now)
   if (!raw || typeof raw !== 'object') return base
-  const out = { ...base, ...raw }
-  out.windows = { ...base.windows }
-  for (const w of WINDOWS) {
-    out.windows[w] = { ...emptyWindow(), ...(raw.windows && raw.windows[w]) }
+  const isV2 = raw.version === 2 && raw.buckets && typeof raw.buckets === 'object'
+  const out = { ...base }
+  out.version = 2
+  out.primaryProvider = typeof raw.primaryProvider === 'string' && raw.primaryProvider ? raw.primaryProvider
+    : (!isV2 && typeof raw.provider === 'string' && raw.provider ? raw.provider : PRIMARY_BUCKET)
+  out.buckets = {}
+  if (isV2) {
+    for (const [key, b] of Object.entries(raw.buckets)) {
+      out.buckets[key] = normalizeBucket(b, key, key === PRIMARY_BUCKET ? raw : null)
+    }
+    if (!out.buckets[PRIMARY_BUCKET]) out.buckets[PRIMARY_BUCKET] = normalizeBucket({}, PRIMARY_BUCKET, raw)
+  } else {
+    out.buckets[PRIMARY_BUCKET] = normalizeBucket(raw, PRIMARY_BUCKET, null)
   }
-  out.status = { ...base.status, ...(raw.status || {}) }
-  out.queue = Array.isArray(raw.queue) ? raw.queue.filter((q) => q && typeof q.sessionId === 'string') : []
+  out.queue = Array.isArray(raw.queue) ? raw.queue.filter((q) => q && typeof q.sessionId === 'string').map((q) => ({ ...q })) : []
+  for (const q of out.queue) {
+    if (typeof q.bucket !== 'string' || !q.bucket) q.bucket = isV2 ? bucketKeyFor(q.provider) : PRIMARY_BUCKET
+  }
   out.processedKeys = raw.processedKeys && typeof raw.processedKeys === 'object' ? raw.processedKeys : {}
-  out.modelConstraints = raw.modelConstraints && typeof raw.modelConstraints === 'object' ? raw.modelConstraints : {}
   out.inflight = raw.inflight && typeof raw.inflight === 'object' ? raw.inflight : null
   out.leader = raw.leader && typeof raw.leader === 'object' ? raw.leader : null
-  // Clamp the backoff level: a corrupt/hand-edited persisted value must not
-  // push the poll schedule outside its designed cap.
-  out.pollBackoffLevel = Math.min(
-    Number.isFinite(raw.pollBackoffLevel) && raw.pollBackoffLevel > 0 ? Math.floor(raw.pollBackoffLevel) : 0,
-    MAX_POLL_BACKOFF_LEVEL,
-  )
+  out.createdAt = typeof raw.createdAt === 'number' ? raw.createdAt : now
   out.updatedAt = now
-  return out
+  return attachLegacy(out)
 }
 
 /**
@@ -170,10 +299,11 @@ export function normalizeState(raw, now = Date.now()) {
  * @param {object} [opts] { windowHint: 'daily'|'weekly'|'monthly'|null, minimumResetAt: number|null }
  */
 export function applyFailure(state, failure, now = Date.now(), opts = {}) {
+  const b = bucketFor(state, opts)
   const cat = quotaCategory(failure)
   if (cat === null) return { changed: false, opened: false, exitCheck: false }
   const san = sanitizeFailure(failure)
-  const wasBlocked = state.blocked
+  const wasBlocked = b.blocked
 
   const hint = WINDOWS.includes(opts.windowHint) ? opts.windowHint : null
   // A 429 proves at least one window is exhausted, not which one. Mark the
@@ -182,7 +312,7 @@ export function applyFailure(state, failure, now = Date.now(), opts = {}) {
   // window; a bare 429 blocks every window conservatively.
   const targets = hint ? [hint] : WINDOWS
   for (const w of targets) {
-    const win = state.windows[w]
+    const win = b.windows[w]
     if (!win.blocked) {
       win.blocked = true
       win.blockedAt = now
@@ -201,29 +331,72 @@ export function applyFailure(state, failure, now = Date.now(), opts = {}) {
   // Per-model constraint: a QUOTA failure can name a model that hit its
   // per-model daily/weekly/monthly cap (budgets.modelLimits / models maps).
   const model = typeof opts.model === 'string' && opts.model.length > 0 ? opts.model : null
-  if (model && !state.modelConstraints) state.modelConstraints = {}
+  if (model && !b.modelConstraints) b.modelConstraints = {}
   if (model) {
-    const mc = state.modelConstraints[model] || { blocked: false, blockedAt: null, lastSuspectAt: null }
+    const mc = b.modelConstraints[model] || { blocked: false, blockedAt: null, lastSuspectAt: null }
     mc.blocked = true
     mc.blockedAt = mc.blockedAt ?? now
     mc.lastSuspectAt = now
-    state.modelConstraints[model] = mc
+    b.modelConstraints[model] = mc
   }
   // Optional single-window evidence (e.g. a QUOTA message names "daily quota"):
   // when the caller knows the hint, only that window is opened.
-  state.blocked = state.blocked === true || targets.some((w) => state.windows[w].blocked)
-  state.lastBlockAt = state.lastBlockAt ?? now
-  state.lastErrorCategory = cat
+  b.blocked = b.blocked === true || targets.some((w) => b.windows[w].blocked)
+  b.lastBlockAt = b.lastBlockAt ?? now
+  b.lastErrorCategory = cat
   // First poll right away-ish: schedule with the waiting cadence.
   if (!wasBlocked) {
-    state.pollBackoffLevel = 0
-    state.nextCheckAt = now + nextCheckDelayMs({ level: 0, resetAt: soonestBlockedReset(state, now), now, force: false, jitter: opts.jitter })
-  } else if (state.nextCheckAt === null || state.nextCheckAt > now + 60_000) {
+    b.pollBackoffLevel = 0
+    b.nextCheckAt = now + nextCheckDelayMs({ level: 0, resetAt: soonestBlockedReset(state, now), now, force: false, jitter: opts.jitter })
+  } else if (b.nextCheckAt === null || b.nextCheckAt > now + 60_000) {
     // A fresh failure during a block should not wait for the far-off poll.
-    state.nextCheckAt = Math.min(state.nextCheckAt ?? Infinity, now + 60_000)
+    b.nextCheckAt = Math.min(b.nextCheckAt ?? Infinity, now + 60_000)
   }
   state.updatedAt = now
   return { changed: true, opened: !wasBlocked, exitCheck: false }
+}
+
+/**
+ * Canary-only recovery (no status endpoint): a canary resume hit quota again.
+ * Back off conservatively (next level, honoring a Retry-After hint) and keep
+ * the bucket blocked. Never pulls the next check in.
+ */
+export function backoffBucket(state, b, now = Date.now(), { retryAfterMs = null, jitter } = {}) {
+  b.canaryFailures = (b.canaryFailures || 0) + 1
+  b.pollBackoffLevel = Math.min(b.pollBackoffLevel + 1, MAX_POLL_BACKOFF_LEVEL)
+  b.nextCheckAt = now + nextCheckDelayMs({
+    level: b.pollBackoffLevel,
+    resetAt: null,
+    now,
+    force: false,
+    jitter,
+    retryAfterMs: typeof retryAfterMs === 'number' && retryAfterMs > 0 ? retryAfterMs : null,
+  })
+  state.updatedAt = now
+}
+
+/**
+ * A canary resume succeeded on a canary-only bucket: the only evidence of
+ * availability such a bucket can have. Clear every window/model constraint.
+ */
+export function clearBucket(state, b, now = Date.now()) {
+  for (const w of WINDOWS) {
+    if (b.windows[w].blocked) {
+      b.windows[w].blocked = false
+      b.windows[w].lastResetSeenAt = now
+    }
+  }
+  for (const mc of Object.values(b.modelConstraints || {})) {
+    if (mc && mc.blocked === true) { mc.blocked = false; mc.lastResetSeenAt = now }
+  }
+  b.blocked = false
+  b.pollBackoffLevel = 0
+  b.canaryFailures = 0
+  b.lastClearAt = now
+  b.lastErrorCategory = null
+  b.hints = { retryAfterMs: null, resetAt: null, lastFailureAt: b.hints?.lastFailureAt ?? null }
+  b.nextCheckAt = pendingCount(state, b.key) > 0 ? now + CLEAR_RELEASE_CHECK_MS : null
+  state.updatedAt = now
 }
 
 /**
@@ -290,30 +463,31 @@ export function windowHasRoom(obs, ceiling = 100) {
 }
 
 export function applyStatus(state, snapshot, now = Date.now(), opts = {}) {
-  state.lastCheckAt = now
-  const prevStatus = state.status
+  const b = bucketFor(state, opts)
+  b.lastCheckAt = now
+  const prevStatus = b.status
   if (!snapshot || snapshot.ok !== true) {
-    state.consecutivePollFailures += 1
-    state.status = {
+    b.consecutivePollFailures += 1
+    b.status = {
       ...prevStatus,
       ok: false,
       errorCategory: snapshot?.errorCategory ?? 'poll-error',
       observedAt: now,
     }
-    state.pollBackoffLevel = Math.min(state.pollBackoffLevel + 1, MAX_POLL_BACKOFF_LEVEL)
-    state.nextCheckAt = now + nextCheckDelayMs({
-      level: state.pollBackoffLevel,
+    b.pollBackoffLevel = Math.min(b.pollBackoffLevel + 1, MAX_POLL_BACKOFF_LEVEL)
+    b.nextCheckAt = now + nextCheckDelayMs({
+      level: b.pollBackoffLevel,
       resetAt: soonestBlockedReset(state, now),
       now,
       force: false,
       jitter: snapshot?.jitter,
     })
     state.updatedAt = now
-    return { cleared: [], stillBlocked: WINDOWS.filter((w) => state.windows[w].blocked), ok: false }
+    return { cleared: [], stillBlocked: WINDOWS.filter((w) => b.windows[w].blocked), ok: false }
   }
 
-  state.consecutivePollFailures = 0
-  state.status = {
+  b.consecutivePollFailures = 0
+  b.status = {
     ok: true,
     errorCategory: null,
     observedAt: now,
@@ -324,7 +498,7 @@ export function applyStatus(state, snapshot, now = Date.now(), opts = {}) {
 
   const cleared = []
   for (const w of WINDOWS) {
-    const win = state.windows[w]
+    const win = b.windows[w]
     const obs = snapshot.windows && snapshot.windows[w]
     if (!obs) continue
     if (typeof obs.usedPercent === 'number') win.usedPercent = obs.usedPercent
@@ -347,10 +521,10 @@ export function applyStatus(state, snapshot, now = Date.now(), opts = {}) {
   // window it appears in (the budgets payload carries a per-model percent map
   // per period). Unknown stays blocked.
   const modelCleared = []
-  if (state.modelConstraints && typeof state.modelConstraints === 'object') {
-    const anyWindowBlocked = WINDOWS.some((w) => state.windows[w].blocked)
-    for (const model of Object.keys(state.modelConstraints)) {
-      const mc = state.modelConstraints[model]
+  if (b.modelConstraints && typeof b.modelConstraints === 'object') {
+    const anyWindowBlocked = WINDOWS.some((w) => b.windows[w].blocked)
+    for (const model of Object.keys(b.modelConstraints)) {
+      const mc = b.modelConstraints[model]
       if (!mc || mc.blocked !== true) continue
       // A model constraint can clear only when EVERY quota window has cleared
       // AND the model's own per-model percent is below the ceiling in every
@@ -371,12 +545,12 @@ export function applyStatus(state, snapshot, now = Date.now(), opts = {}) {
     }
   }
 
-  const anyModelBlocked = state.modelConstraints
-    ? Object.values(state.modelConstraints).some((m) => m && m.blocked === true)
+  const anyModelBlocked = b.modelConstraints
+    ? Object.values(b.modelConstraints).some((m) => m && m.blocked === true)
     : false
-  state.blocked = WINDOWS.some((w) => state.windows[w].blocked) || anyModelBlocked
-  if (!state.blocked) {
-    state.pollBackoffLevel = 0
+  b.blocked = WINDOWS.some((w) => b.windows[w].blocked) || anyModelBlocked
+  if (!b.blocked) {
+    b.pollBackoffLevel = 0
     // The clear path must RECOMPUTE nextCheckAt from `now`, never leave the
     // blocked-era value (stale, usually already in the past) behind. Idle with
     // nothing pending means no polling — timer cleared. With pending work,
@@ -384,16 +558,16 @@ export function applyStatus(state, snapshot, now = Date.now(), opts = {}) {
     // the ~30-min idle default before its release look (live bug behind the
     // 2026-12-27 incident): a done row re-opened by a new failure needs a
     // prompt status re-check to release, not the idle timer.
-    state.nextCheckAt = pendingCount(state) > 0 ? now + CLEAR_RELEASE_CHECK_MS : null
-    state.lastClearAt = now
-    state.lastErrorCategory = null
+    b.nextCheckAt = pendingCount(state, b.key) > 0 ? now + CLEAR_RELEASE_CHECK_MS : null
+    b.lastClearAt = now
+    b.lastErrorCategory = null
   } else {
-    state.pollBackoffLevel = Math.min(state.pollBackoffLevel + 1, MAX_POLL_BACKOFF_LEVEL)
+    b.pollBackoffLevel = Math.min(b.pollBackoffLevel + 1, MAX_POLL_BACKOFF_LEVEL)
     const rlReset = snapshot.rateLimit && typeof snapshot.rateLimit.resetInSeconds === 'number'
       ? snapshot.rateLimit.resetInSeconds * 1000
       : null
-    state.nextCheckAt = now + nextCheckDelayMs({
-      level: state.pollBackoffLevel,
+    b.nextCheckAt = now + nextCheckDelayMs({
+      level: b.pollBackoffLevel,
       resetAt: soonestBlockedReset(state, now),
       now,
       force: false,
@@ -405,7 +579,7 @@ export function applyStatus(state, snapshot, now = Date.now(), opts = {}) {
   return {
     cleared,
     modelCleared,
-    stillBlocked: WINDOWS.filter((w) => state.windows[w].blocked),
+    stillBlocked: WINDOWS.filter((w) => b.windows[w].blocked),
     ok: true,
   }
 }
@@ -477,7 +651,7 @@ export const QUEUE_STATES = ['queued', 'resuming', 'done', 'failed', 'cancelled'
  * @param {number} now
  * @returns {{reopened: boolean, item: object|null}}
  */
-export function reopenDone(state, key, errorCategory, now = Date.now()) {
+export function reopenDone(state, key, errorCategory, now = Date.now(), bucket = null) {
   const item = state.queue.find((q) => q.key === key) ?? null
   if (item) {
     item.state = 'queued'
@@ -486,6 +660,7 @@ export function reopenDone(state, key, errorCategory, now = Date.now()) {
     item.updatedAt = now
     item.errorCategory = typeof errorCategory === 'string' ? errorCategory : null
     item.lastError = null
+    if (bucket) item.bucket = bucket
   }
   delete state.processedKeys[key]
   state.updatedAt = now
@@ -508,7 +683,8 @@ export function reopenDone(state, key, errorCategory, now = Date.now()) {
 export function enqueueResume(state, input, now = Date.now()) {
   const sessionId = typeof input?.sessionId === 'string' ? input.sessionId.trim() : ''
   if (!sessionId) return { added: false, item: null, reason: 'missing-session' }
-  const provider = typeof input.provider === 'string' ? input.provider : state.provider
+  const provider = typeof input.provider === 'string' && input.provider ? input.provider : state.provider
+  const bucket = typeof input.bucket === 'string' && input.bucket ? input.bucket : bucketKeyFor(provider, input.account)
   const workRef = typeof input.workRef === 'string' && input.workRef ? input.workRef : (input.workRef === null ? null : null)
   const errorCategory = typeof input.errorCategory === 'string' ? input.errorCategory : (state.lastErrorCategory ?? null)
   const key = queueKey(sessionId, workRef)
@@ -522,7 +698,7 @@ export function enqueueResume(state, input, now = Date.now()) {
       // force (deterministic rule, see onQuotaFailure); a stale echo must NOT
       // come through here and stays on the filter below. Reopen in place —
       // one row per key, never a duplicate.
-      const reopen = reopenDone(state, key, errorCategory, now)
+      const reopen = reopenDone(state, key, errorCategory, now, bucket)
       if (reopen.reopened) return { added: true, item: reopen.item, reopened: true }
       // Done marker without a row (corrupt/partial state): the marker is
       // cleared above, so enqueue a fresh row below.
@@ -542,6 +718,7 @@ export function enqueueResume(state, input, now = Date.now()) {
       existing.attempts = 0
       existing.lastError = null
       existing.errorCategory = errorCategory
+      existing.bucket = bucket
       state.updatedAt = now
       return { added: true, item: existing, reopened: true }
     }
@@ -557,6 +734,7 @@ export function enqueueResume(state, input, now = Date.now()) {
       ? input.idempotencyKey
       : key,
     provider,
+    bucket,
     errorCategory,
     model: typeof input.model === 'string' && input.model ? input.model : null,
     state: 'queued',
@@ -571,14 +749,22 @@ export function enqueueResume(state, input, now = Date.now()) {
   return { added: true, item }
 }
 
+/** The bucket a queue row belongs to (rows from before buckets are berget). */
+export function rowBucket(row) {
+  return row && typeof row.bucket === 'string' && row.bucket ? row.bucket : PRIMARY_BUCKET
+}
+
 export function queueKey(sessionId, workRef) {
   return `${sessionId}::${workRef ?? ''}`
 }
 
 /** Pending queue count (queued + resuming; done/failed remain as history). */
-export function pendingCount(state) {
+export function pendingCount(state, bucketKey = null) {
   let n = 0
-  for (const q of state.queue) if (q.state === 'queued' || q.state === 'resuming') n += 1
+  for (const q of state.queue) {
+    if (bucketKey !== null && rowBucket(q) !== bucketKey) continue
+    if (q.state === 'queued' || q.state === 'resuming') n += 1
+  }
   return n
 }
 
@@ -611,8 +797,10 @@ export function markFailed(state, key, errorCategory, now = Date.now()) {
  * Every known window must be unblocked, the status poll must be fresh and
  * healthy, and no predicted reset may still be in the past.
  */
-export function canRelease(state, now = Date.now(), { statusFreshMs = 2 * 15 * 60_000 } = {}) {
-  if (state.blocked) return { ok: false, reason: 'windows-blocked' }
+export function canRelease(state, now = Date.now(), { statusFreshMs = 2 * 15 * 60_000, bucket = null, canaryOnly = false } = {}) {
+  const b = bucket && typeof bucket === 'object' ? bucket : getBucket(state, PRIMARY_BUCKET)
+  const rows = state.queue.filter((q) => rowBucket(q) === b.key)
+  if (!canaryOnly && b.blocked) return { ok: false, reason: 'windows-blocked' }
   if (state.inflight && typeof state.inflight.key === 'string') {
     // A cross-process release is in flight (lease-protected). Only its owner
     // may continue; nobody else releases on this tick.
@@ -620,12 +808,21 @@ export function canRelease(state, now = Date.now(), { statusFreshMs = 2 * 15 * 6
       return { ok: false, reason: 'single-flight' }
     }
   }
-  if (state.queue.length === 0) return { ok: false, reason: 'empty-queue' }
-  if (state.status.ok !== true) return { ok: false, reason: 'status-not-ok' }
-  if (typeof state.status.observedAt !== 'number' || now - state.status.observedAt > statusFreshMs) {
+  if (canaryOnly) {
+    // No status endpoint: the ONLY way out of a block is a single canary resume
+    // once the backoff timer is due. Unknown never means available.
+    if (rows.length === 0) return { ok: false, reason: 'empty-queue' }
+    if (b.blocked && !(typeof b.nextCheckAt === 'number' && b.nextCheckAt <= now)) return { ok: false, reason: 'backoff-pending' }
+    const pending = rows.filter((q) => q.state === 'queued')
+    if (pending.length === 0) return { ok: false, reason: 'nothing-pending' }
+    return { ok: true, reason: null, pending, canary: b.blocked === true }
+  }
+  if (rows.length === 0) return { ok: false, reason: 'empty-queue' }
+  if (b.status.ok !== true) return { ok: false, reason: 'status-not-ok' }
+  if (typeof b.status.observedAt !== 'number' || now - b.status.observedAt > statusFreshMs) {
     return { ok: false, reason: 'status-stale' }
   }
-  const pending = state.queue.filter((q) => q.state === 'queued')
+  const pending = rows.filter((q) => q.state === 'queued')
   if (pending.length === 0) return { ok: false, reason: 'nothing-pending' }
   return { ok: true, reason: null, pending }
 }
@@ -643,6 +840,7 @@ export function planRelease(state, opts = {}) {
   const gate = canRelease(state, now, opts)
   if (!gate.ok) return { release: [], phase: null, reason: gate.reason }
   const pending = gate.pending
+  const bucketKey = (opts.bucket && opts.bucket.key) || PRIMARY_BUCKET
   const canaryBatch = Math.max(1, opts.canaryBatch ?? 1)
   const batch = Math.max(1, opts.batch ?? 1)
 
@@ -665,7 +863,7 @@ export function planRelease(state, opts = {}) {
     head.state = 'queued'
     head.inflightAt = null
   }
-  const totalResumedSoFar = state.queue.filter((q) => q.state === 'done').length
+  const totalResumedSoFar = gate.canary ? 0 : state.queue.filter((q) => q.state === 'done' && rowBucket(q) === bucketKey).length
   const limit = totalResumedSoFar === 0 ? canaryBatch : batch
   const release = pending.slice(0, Math.min(limit, pending.length)).map((q) => q.key)
   return {
@@ -678,7 +876,46 @@ export function planRelease(state, opts = {}) {
 
 // ── Sanitized status surface ─────────────────────────────────────────────────
 
-export function publicStatus(state, now = Date.now()) {
+/** Sanitized per-bucket status (structured facts only — never tokens/prompts). */
+export function publicBucketStatus(state, b, now = Date.now(), { canaryOnly = false } = {}) {
+  const windows = {}
+  for (const w of WINDOWS) {
+    const win = b.windows[w]
+    windows[w] = {
+      blocked: win.blocked === true,
+      usedPercent: typeof win.usedPercent === 'number' ? win.usedPercent : null,
+      resetAt: typeof win.resetAt === 'number' ? win.resetAt : null,
+      blockedAt: typeof win.blockedAt === 'number' ? win.blockedAt : null,
+    }
+  }
+  const modelConstraints = b.modelConstraints && typeof b.modelConstraints === 'object'
+    ? Object.keys(b.modelConstraints).filter((m) => b.modelConstraints[m] && b.modelConstraints[m].blocked === true)
+    : []
+  const rows = state.queue.filter((q) => rowBucket(q) === b.key)
+  return {
+    bucket: b.key,
+    provider: b.provider,
+    account: b.account ?? null,
+    blocked: b.blocked === true,
+    blockedModels: modelConstraints,
+    windows,
+    blockedWindows: WINDOWS.filter((w) => b.windows[w].blocked),
+    queuedCount: rows.filter((q) => q.state === 'queued' || q.state === 'resuming').length,
+    failedCount: rows.filter((q) => q.state === 'failed').length,
+    doneCount: rows.filter((q) => q.state === 'done').length,
+    lastErrorCategory: b.lastErrorCategory,
+    last: typeof b.lastCheckAt === 'number' ? b.lastCheckAt : null,
+    next: typeof b.nextCheckAt === 'number' ? b.nextCheckAt : null,
+    consecutivePollFailures: b.consecutivePollFailures,
+    statusOk: b.status.ok,
+    statusErrorCategory: b.status.errorCategory,
+    statusObservedAt: b.status.observedAt,
+    recovery: canaryOnly ? 'canary' : 'status',
+    canRelease: b.blocked ? false : canRelease(state, now, { statusFreshMs: Infinity, bucket: b, canaryOnly }).ok,
+  }
+}
+
+export function publicStatus(state, now = Date.now(), { canaryOnlyFor = () => false } = {}) {
   const windows = {}
   for (const w of WINDOWS) {
     const win = state.windows[w]
@@ -693,6 +930,12 @@ export function publicStatus(state, now = Date.now()) {
   const modelConstraints = state.modelConstraints && typeof state.modelConstraints === 'object'
     ? Object.keys(state.modelConstraints).filter((m) => state.modelConstraints[m] && state.modelConstraints[m].blocked === true)
     : []
+  const buckets = {}
+  for (const [key, b] of Object.entries(state.buckets || {})) {
+    buckets[key] = publicBucketStatus(state, b, now, { canaryOnly: canaryOnlyFor(b.provider) })
+  }
+  // Legacy top-level fields describe the primary (berget) bucket so existing
+  // consumers keep working; `buckets` carries every bucket.
   return {
     provider: state.provider,
     account: state.account,
@@ -715,6 +958,8 @@ export function publicStatus(state, now = Date.now()) {
     tier: state.status.tier,
     dailyResets: state.status.dailyResets,
     canRelease: state.blocked ? false : canRelease(state, now, { statusFreshMs: Infinity }).ok,
+    anyBlocked: anyBucketBlocked(state),
+    buckets,
   }
 }
 

@@ -195,3 +195,28 @@ refused without writes.
 **Scope note**: this is a live-machine LINK enablement only. Other machines
 are NOT covered — they need a kit tarball (`pnpm rebake`), which stays
 deferred until live verification.
+
+## Per-bucket state
+
+Quota state is held per **bucket**, keyed `provider[/account]` (`berget`,
+`github-copilot`, `acme/team-a`). Each bucket has its own windows, model
+constraints, blocked flag and poll schedule; a durable queue row records its
+bucket. A block gates only work routed to that bucket:
+
+- dispatch/spawn tools resolve the target route (`model`, `coordinators[].model`,
+  else the calling session's provider);
+- send/prompt/resume/peer-message tools use the target session's last known
+  provider, else the caller's;
+- mail (`*_signal`) is gated only for a session recipient, never for a
+  capability name;
+- coordination tools (status, collect, children, listen, board) are never gated.
+
+Failures are charged to the provider/account of the failing request
+(`payload.provider`, optional `payload.account`: a seat id or operator alias —
+never a token hash). A provider with no adapter uses the generic adapter: no
+status endpoint, Retry-After hint plus exponential backoff, and a single
+canary resume as the only way to clear. `adapters.js` holds the Berget adapter
+(wraps `budgets.js`), the generic adapter and a Copilot stub
+(`not-implemented`). Older single-breaker state files migrate into bucket
+`berget`; `GET /api/quota-guardian/status` keeps its top-level fields for
+`berget` and adds `buckets`.

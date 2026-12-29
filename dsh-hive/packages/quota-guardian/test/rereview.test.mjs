@@ -163,8 +163,10 @@ test('A2: peer spawn / send / peer_message / signal / helm alias twins are all g
     'hive_dispatch', 'helm_crew_dispatch', 'helm_dispatch',
     'hive_peer_spawn', 'helm_peer_spawn',
     'hive_send', 'helm_crew_send', 'helm_prompt', 'helm_resume',
-    'hive_peer_message', 'helm_peer_message', 'hive_signal', 'helm_comms_signal',
+    'hive_peer_message', 'helm_peer_message',
     'subagent', 'subagent_spawn', 'subagent_fork', 'subagent_start', 'schedule_run',
+    // hive_signal / helm_comms_signal (mail) are gated only by a SESSION recipient's
+    // bucket — see buckets.test.mjs.
   ];
   for (const name of gated) {
     const d = await ctx._emitWaterfall('tools/pre-execute', { name, arguments: { message: 'x' }, agent: { id: 'c', session: { id: 'c' } } }, async () => ({ kind: 'allow' }));

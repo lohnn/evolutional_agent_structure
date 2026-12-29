@@ -143,8 +143,10 @@ test('1a: tools/pre-execute gate denies automated dispatch while blocked and ret
     'helm_dispatch', 'hive_dispatch', 'helm_crew_dispatch',
     'hive_peer_spawn', 'helm_peer_spawn',
     'hive_send', 'helm_crew_send', 'helm_prompt', 'helm_resume',
-    'hive_peer_message', 'helm_peer_message', 'hive_signal', 'helm_comms_signal',
+    'hive_peer_message', 'helm_peer_message',
     'subagent', 'subagent_spawn', 'schedule_run',
+    // hive_signal / helm_comms_signal (mail) are gated only by a SESSION recipient's
+    // bucket — see buckets.test.mjs.
   ]) {
     let nextCalled = 0;
     const decision = await ctx._emitWaterfall('tools/pre-execute', {
@@ -157,7 +159,7 @@ test('1a: tools/pre-execute gate denies automated dispatch while blocked and ret
   }
 
   const st = await svc.status();
-  assert.ok(st.queuedCount >= 17, 'gated work queued as pointers beside the model-failure session');
+  assert.ok(st.queuedCount >= 15, 'gated work queued as pointers beside the model-failure session');
   const disk = JSON.parse(readFileSync(process.env.DSH_QUOTA_GUARDIAN_STATE, 'utf8'));
   assert.equal(JSON.stringify(disk).includes('secret'), false, 'no prompt payload in queue state');
 

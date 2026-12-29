@@ -7,6 +7,7 @@
     "index.js",
     "core.js",
     "budgets.js",
+    "adapters.js",
     "cordis.patch.yml"
   ],
   "type": "module",
@@ -15,6 +16,7 @@
     ".": "./index.js",
     "./core": "./core.js",
     "./budgets": "./budgets.js",
+    "./adapters": "./adapters.js",
     "./package.json": "./package.json"
   },
   "dsh": {
