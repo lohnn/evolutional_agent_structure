@@ -1380,6 +1380,10 @@ export function apply(ctx) {
       },
     }), 'quota-guardian check-now route');
 
+    // Override surface. Grants are NOT creatable over HTTP: the operator CLI
+    // (dsh-hive/scripts/quota-override.mjs) is the only grant path. This route
+    // lists active grants (GET, sanitized) and revokes one (DELETE ?id=, the
+    // safe direction, same-origin fenced). Every other method, POST included, is 405.
     ctx.effect(() => webServer.register({
       kind: 'exact',
       path: OVERRIDE_ROUTE,
@@ -1389,39 +1393,22 @@ export function apply(ctx) {
           json(res, 200, { ok: true, grants: (await overrides.list()).map(publicGrant) });
           return;
         }
-        if (method !== 'POST' && method !== 'DELETE') {
+        if (method !== 'DELETE') {
           json(res, 405, { ok: false, reason: 'method-not-allowed' });
           return;
         }
-        // Operator-only fence (a convenience, not a security boundary): a real
-        // browser Origin that equals Host, plus a marker header. A request with
-        // no Origin (an agent's curl) is rejected outright.
+        // Operator fence (a convenience, not a security boundary): a browser
+        // Origin equal to Host plus a marker header. No Origin = rejected.
         const fence = operatorFence(req.headers);
         if (fence) {
           json(res, 403, { ok: false, reason: fence });
-          return;
-        }
-        await load();
-        if (method === 'POST') {
-          let body;
-          try { body = await readJsonBody(req); } catch { json(res, 400, { ok: false, reason: 'bad-body' }); return; }
-          const scope = body && typeof body.scope === 'object' && body.scope
-            ? body.scope
-            : { kind: body?.kind, hours: body?.hours, sessionId: body?.sessionId };
-          const bucket = typeof body?.bucket === 'string' ? body.bucket : '';
-          const resetAt = state.buckets[bucket]?.allowance?.resetAt ?? null;
-          const result = await overrides.grant({ bucket, scope, resetAt });
-          if (!result.ok) { json(res, 400, { ok: false, reason: result.reason }); return; }
-          log.info?.('[dsh-quota-guardian] operator override granted (bucket=%s scope=%s)', bucket, result.grant.scope.kind);
-          schedulePoll();
-          attemptRelease().catch(() => {});
-          json(res, 200, { ok: true, grant: publicGrant(result.grant) });
           return;
         }
         let id = '';
         try { id = new URL(req.url || '', 'http://local').searchParams.get('id') || ''; } catch {}
         if (!id) { json(res, 400, { ok: false, reason: 'missing-id' }); return; }
         const result = await overrides.revoke(id);
+        if (result.ok) log.info?.('[dsh-quota-guardian] operator override revoked');
         json(res, result.ok ? 200 : 404, result.ok ? { ok: true } : { ok: false, reason: result.reason });
       },
     }), 'quota-guardian override route');

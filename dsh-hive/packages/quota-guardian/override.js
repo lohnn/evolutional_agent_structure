@@ -11,8 +11,14 @@
  * Every grant lives at most MAX_GRANT_MS. Expiry is evaluated on read
  * (gate and status calls) and expired grants are pruned and audited.
  *
- * These are convenience fences, not a security boundary: a process with shell
- * access can write the file. The audit line + status visibility are the control.
+ * GRANTS ARE OPERATOR-ONLY BY PLACEMENT. The only code that calls grant() is
+ * the operator CLI (dsh-hive/scripts/quota-override.mjs). The HTTP route can
+ * list grants (GET) and revoke one (DELETE); it cannot create one. ~/.dsh sits
+ * outside the hands workspace-write sandbox, so an agent's file tools cannot
+ * reach it either. Revoke is the safe direction and is allowed over HTTP.
+ *
+ * Shell access as the operator user can still write the file; the audit line
+ * and status visibility are the control for that case.
  * Audit lines carry ids, bucket keys, scope kinds and timestamps only — never
  * tokens or prompt text.
  */
@@ -23,9 +29,43 @@ import { homedir } from 'node:os'
 import { randomUUID } from 'node:crypto'
 
 export const MAX_GRANT_MS = 24 * 60 * 60_000
-export const OVERRIDE_FILE = () => join(homedir(), '.dsh', 'quota-guardian-override.json')
-export const AUDIT_FILE = () => join(homedir(), '.dsh', 'quota-guardian-audit.jsonl')
+// Test/operator seams: DSH_QUOTA_GUARDIAN_OVERRIDE / DSH_QUOTA_GUARDIAN_AUDIT
+// relocate the files; otherwise they live under the operator's HOME.
+export const OVERRIDE_FILE = () => process.env.DSH_QUOTA_GUARDIAN_OVERRIDE || join(homedir(), '.dsh', 'quota-guardian-override.json')
+export const AUDIT_FILE = () => process.env.DSH_QUOTA_GUARDIAN_AUDIT || join(homedir(), '.dsh', 'quota-guardian-audit.jsonl')
 export const POLICY_FILE = () => join(homedir(), '.dsh', 'quota-guardian-policy.json')
+
+/** Cross-process lock on `${path}.lock` (same wx/stale protocol as the plugin's
+ *  state lock). Used by the operator CLI so a grant cannot interleave with the
+ *  plugin's prune-and-rewrite. */
+export async function withFileLock(path, op, fn, { deadlineMs = 8000, staleMs = 30000 } = {}) {
+  const { openSync, writeSync, closeSync, unlinkSync, statSync } = await import('node:fs')
+  const lockFile = `${path}.lock`
+  const deadline = Date.now() + deadlineMs
+  await mkdir(dirname(path), { recursive: true })
+  for (;;) {
+    const nonce = randomUUID()
+    try {
+      const fd = openSync(lockFile, 'wx', 0o600)
+      try { writeSync(fd, JSON.stringify({ pid: process.pid, at: Date.now(), op, nonce })) } finally { closeSync(fd) }
+      try {
+        return await fn()
+      } finally {
+        try {
+          const holder = JSON.parse(await readFile(lockFile, 'utf8'))
+          if (holder && holder.nonce === nonce) unlinkSync(lockFile)
+        } catch {}
+      }
+    } catch (e) {
+      if (e?.code !== 'EEXIST') throw e
+      let ageMs = 0
+      try { ageMs = Date.now() - statSync(lockFile).mtimeMs } catch { continue }
+      if (ageMs > staleMs) { try { unlinkSync(lockFile) } catch {} ; continue }
+      if (Date.now() >= deadline) throw new Error('quota-guardian override lock busy')
+      await new Promise((r) => setTimeout(r, 25))
+    }
+  }
+}
 
 const BUCKET_RE = /^[a-z0-9][a-z0-9._-]{0,63}(\/[a-z0-9][a-z0-9._-]{0,63})?$/
 
@@ -160,7 +200,20 @@ export function createOverrideStore({ clock = Date.now, lock = null, overridePat
     }))
   }
 
-  return { list, grant, revoke }
+  /** Revoke every active grant (operator CLI `revoke --all`). */
+  function revokeAll() {
+    return serial(() => locked('override-revoke-all', async () => {
+      const now = clock()
+      const all = (await readGrants()).filter((g) => g.expiresAt > now)
+      await writeGrants([])
+      for (const g of all) {
+        await appendAudit(auditPath(), { at: now, event: 'revoke', id: g.id, bucket: g.bucket, scope: g.scope.kind })
+      }
+      return { ok: true, revoked: all.length }
+    }))
+  }
+
+  return { list, grant, revoke, revokeAll }
 }
 
 /** Does any grant in `grants` lift the pause on `bucket` for `sessionId`? */

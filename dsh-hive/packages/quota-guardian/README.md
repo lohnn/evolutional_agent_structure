@@ -262,12 +262,46 @@ grants are pruned. Every grant, revoke and expiry appends a line (ids, bucket,
 scope kind, timestamps; no secrets or prompt text) to
 `~/.dsh/quota-guardian-audit.jsonl` (0600). Status lists active grants per bucket.
 
-Routes on `/api/quota-guardian/override`: `POST {bucket, scope}` grants,
-`DELETE ?id=` revokes, `GET` lists sanitized active grants. POST/DELETE require a
-browser `Origin` equal to `Host` (a request without `Origin`, such as an agent's
-`curl`, is rejected) and the header `x-quota-guardian-operator: 1`. There is
-deliberately no agent tool for this.
+**The operator CLI is the only grant path.** `dsh-hive/scripts/quota-override.mjs`
+(plain node, no dependencies) shares this module's store, so validation, the 24 h
+cap, atomic 0600 writes and the audit line are the same code the plugin reads:
 
-**These are convenience fences, not a security boundary.** An agent with shell
-access can still write the override file directly. The audit trail and the grant
-visibility in status are the control.
+```
+node dsh-hive/scripts/quota-override.mjs grant --bucket github-copilot --hours 2
+node dsh-hive/scripts/quota-override.mjs grant --bucket github-copilot --until-reset
+node dsh-hive/scripts/quota-override.mjs grant --bucket github-copilot --session <id>
+node dsh-hive/scripts/quota-override.mjs revoke --id <grant-id>   # or --all
+node dsh-hive/scripts/quota-override.mjs show
+```
+
+- `--hours N` accepts `0 < N <= 24`. `--until-reset` reads the bucket's last
+  known allowance reset from the guardian state file (`~/.dsh/quota-guardian.json`)
+  and is refused when that reset is unknown or already past; it is capped at 24 h.
+- `--session <id>` lifts the pause for that session only; without it a grant is
+  bucket-wide.
+- Exit codes: 0 done, 1 refused, 2 usage error. Nothing secret is read or printed.
+- Seams for tests and unusual layouts: `DSH_QUOTA_GUARDIAN_OVERRIDE`,
+  `DSH_QUOTA_GUARDIAN_AUDIT`, `DSH_QUOTA_GUARDIAN_STATE`.
+
+**HTTP cannot create a grant.** `/api/quota-guardian/override` serves only:
+
+- `GET`: sanitized active grants (id, bucket, scope, timestamps).
+- `DELETE ?id=`: revoke one grant. This is the safe direction. It requires a
+  browser `Origin` equal to `Host` plus `x-quota-guardian-operator: 1`; a request
+  without `Origin` or from another origin is rejected 403.
+- Anything else, `POST` included, returns `405`. No code path in the plugin calls
+  `grant()`.
+
+**Why grants live outside HTTP and the workspace.** The grant file sits under
+`~/.dsh`, which is outside the hands workspace-write sandbox, so an agent's file
+tools cannot write it. An agent can reach the HTTP surface, so the surface gets no
+grant verb at all. Header or Origin checks alone would not stop an agent that
+shells out with `curl` and sets both headers.
+
+A grant takes effect at the next gate call (the file is re-read on every gate
+call). A queued session is released on the guardian's next release tick, which
+runs about once a minute while work is queued behind a paused bucket.
+
+**These are convenience fences, not a security boundary.** A process running as
+the operator user with shell access can still write the file directly. The audit
+trail and the grant visibility in status are the control.
