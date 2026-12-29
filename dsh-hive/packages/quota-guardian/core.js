@@ -80,6 +80,13 @@ export function sanitizeFailure(failure) {
 
 export const WINDOWS = ['daily', 'weekly', 'monthly']
 
+/** Cap for the adaptive status-poll backoff level (5 min × 1.7^level, capped). */
+export const MAX_POLL_BACKOFF_LEVEL = 6
+
+/** Re-check delay after a full clear while work is still pending (a prompt
+ *  release/re-observation tick — not the 30-min idle default). */
+export const CLEAR_RELEASE_CHECK_MS = 60_000
+
 /** Default window record. `usedPercent: null` means "unknown" (poll has never succeeded). */
 export function emptyWindow() {
   return {
@@ -143,6 +150,12 @@ export function normalizeState(raw, now = Date.now()) {
   out.modelConstraints = raw.modelConstraints && typeof raw.modelConstraints === 'object' ? raw.modelConstraints : {}
   out.inflight = raw.inflight && typeof raw.inflight === 'object' ? raw.inflight : null
   out.leader = raw.leader && typeof raw.leader === 'object' ? raw.leader : null
+  // Clamp the backoff level: a corrupt/hand-edited persisted value must not
+  // push the poll schedule outside its designed cap.
+  out.pollBackoffLevel = Math.min(
+    Number.isFinite(raw.pollBackoffLevel) && raw.pollBackoffLevel > 0 ? Math.floor(raw.pollBackoffLevel) : 0,
+    MAX_POLL_BACKOFF_LEVEL,
+  )
   out.updatedAt = now
   return out
 }
@@ -287,7 +300,7 @@ export function applyStatus(state, snapshot, now = Date.now(), opts = {}) {
       errorCategory: snapshot?.errorCategory ?? 'poll-error',
       observedAt: now,
     }
-    state.pollBackoffLevel = Math.min(state.pollBackoffLevel + 1, 6)
+    state.pollBackoffLevel = Math.min(state.pollBackoffLevel + 1, MAX_POLL_BACKOFF_LEVEL)
     state.nextCheckAt = now + nextCheckDelayMs({
       level: state.pollBackoffLevel,
       resetAt: soonestBlockedReset(state, now),
@@ -364,11 +377,18 @@ export function applyStatus(state, snapshot, now = Date.now(), opts = {}) {
   state.blocked = WINDOWS.some((w) => state.windows[w].blocked) || anyModelBlocked
   if (!state.blocked) {
     state.pollBackoffLevel = 0
-    state.nextCheckAt = null
+    // The clear path must RECOMPUTE nextCheckAt from `now`, never leave the
+    // blocked-era value (stale, usually already in the past) behind. Idle with
+    // nothing pending means no polling — timer cleared. With pending work,
+    // though, a stale/null nextCheckAt here let a re-queued session sit out
+    // the ~30-min idle default before its release look (live bug behind the
+    // 2026-12-27 incident): a done row re-opened by a new failure needs a
+    // prompt status re-check to release, not the idle timer.
+    state.nextCheckAt = pendingCount(state) > 0 ? now + CLEAR_RELEASE_CHECK_MS : null
     state.lastClearAt = now
     state.lastErrorCategory = null
   } else {
-    state.pollBackoffLevel = Math.min(state.pollBackoffLevel + 1, 6)
+    state.pollBackoffLevel = Math.min(state.pollBackoffLevel + 1, MAX_POLL_BACKOFF_LEVEL)
     const rlReset = snapshot.rateLimit && typeof snapshot.rateLimit.resetInSeconds === 'number'
       ? snapshot.rateLimit.resetInSeconds * 1000
       : null
@@ -445,11 +465,45 @@ export function nextCheckDelayMs({
 export const QUEUE_STATES = ['queued', 'resuming', 'done', 'failed', 'cancelled']
 
 /**
+ * Re-arm one already-done queue row IN PLACE on a genuinely new quota failure:
+ * same key → same single row, never a duplicate. Resets the row to queued,
+ * drops attempts and lastError, stamps the new enqueue time and error
+ * category, and clears the sticky done marker so the release gate can run the
+ * session again (markResumed re-stamps the marker on the next settle).
+ *
+ * @param {object} state
+ * @param {string} key
+ * @param {string|null} errorCategory
+ * @param {number} now
+ * @returns {{reopened: boolean, item: object|null}}
+ */
+export function reopenDone(state, key, errorCategory, now = Date.now()) {
+  const item = state.queue.find((q) => q.key === key) ?? null
+  if (item) {
+    item.state = 'queued'
+    item.attempts = 0
+    item.enqueuedAt = now
+    item.updatedAt = now
+    item.errorCategory = typeof errorCategory === 'string' ? errorCategory : null
+    item.lastError = null
+  }
+  delete state.processedKeys[key]
+  state.updatedAt = now
+  return { reopened: !!item, item }
+}
+
+/**
  * Idempotent enqueue of a resume pointer. The same (sessionId, workRef) pair
  * is one logical item forever: duplicates from repeated failure events or a
  * restarted process collapse onto the existing record.
  *
- * @returns {{added: boolean, item: object, reason?: string}}
+ * A done row is a hard duplicate filter by default: a stale echo of a failure
+ * the row already consumed must not requeue it ('already-done'). A genuinely
+ * NEW quota failure passes input.force (see onQuotaFailure's freshness rule);
+ * reopenDone() then re-arms the SAME row — one row per key, never a duplicate.
+ *
+ * @param {object} [input.force] reopen an already-done row on a new failure
+ * @returns {{added: boolean, item: object, reason?: string, reopened?: boolean}}
  */
 export function enqueueResume(state, input, now = Date.now()) {
   const sessionId = typeof input?.sessionId === 'string' ? input.sessionId.trim() : ''
@@ -460,10 +514,23 @@ export function enqueueResume(state, input, now = Date.now()) {
   const key = queueKey(sessionId, workRef)
 
   if (state.processedKeys[key] === 'done') {
-    // The pointer was resumed successfully. A stale duplicate event must not
-    // requeue it. A genuinely repeated failure clears the marker first (see
-    // processedKeys plus reopenDone), so this is a hard duplicate filter.
-    return { added: false, item: state.queue.find((q) => q.key === key) ?? null, reason: 'already-done' }
+    const doneRow = state.queue.find((q) => q.key === key) ?? null
+    if (input.force === true) {
+      // Genuinely NEW quota failure after a completed resume (live incident
+      // 2026-12-27: the hard filter silently swallowed it forever, so the
+      // session never resumed again). The caller proves the event is new with
+      // force (deterministic rule, see onQuotaFailure); a stale echo must NOT
+      // come through here and stays on the filter below. Reopen in place —
+      // one row per key, never a duplicate.
+      const reopen = reopenDone(state, key, errorCategory, now)
+      if (reopen.reopened) return { added: true, item: reopen.item, reopened: true }
+      // Done marker without a row (corrupt/partial state): the marker is
+      // cleared above, so enqueue a fresh row below.
+    } else {
+      // The pointer was resumed successfully; a stale duplicate event must
+      // not requeue it. This stays the default hard duplicate filter.
+      return { added: false, item: doneRow, reason: 'already-done' }
+    }
   }
   const existing = state.queue.find((q) => q.key === key)
   if (existing) {

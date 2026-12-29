@@ -12,12 +12,16 @@ import {
   markResumed,
   markFailed,
   pendingCount,
+  reopenDone,
+  queueKey,
   canRelease,
   planRelease,
   publicStatus,
   nextCheckDelayMs,
   earliestResetAt,
   dueResets,
+  CLEAR_RELEASE_CHECK_MS,
+  MAX_POLL_BACKOFF_LEVEL,
 } from '../core.js';
 
 // Deterministic jitter (always midpoint).
@@ -233,6 +237,111 @@ test('a failed row reopens in place, never duplicated', () => {
   assert.equal(b.item.key, a.item.key);
   assert.equal(s.queue.length, 1);
   assert.equal(pendingCount(s), 1);
+});
+
+// ── WI-135 incident: a done row could never re-enter the queue ───────────────
+
+test('a done row re-opens in place on a genuinely new quota failure (force), exactly once', () => {
+  const s = createState(T0);
+  const a = enqueueResume(s, { sessionId: 'ses-1', errorCategory: 'rate-limit' }, T0);
+  assert.equal(markResumed(s, a.item.key, T0 + 100), true); // resumed once, row settles done
+  assert.equal(pendingCount(s), 0);
+
+  // A stale duplicate right after settlement stays a hard duplicate filter.
+  const stale = enqueueResume(s, { sessionId: 'ses-1' }, T0 + 101);
+  assert.equal(stale.added, false);
+  assert.equal(stale.reason, 'already-done');
+  assert.equal(pendingCount(s), 0);
+  assert.equal(s.queue.length, 1);
+
+  // A genuinely new quota failure (force) re-arms the SAME row, once.
+  const fresh = enqueueResume(s, { sessionId: 'ses-1', errorCategory: 'quota', force: true }, T0 + 86_400_000);
+  assert.equal(fresh.added, true);
+  assert.equal(fresh.reopened, true);
+  assert.equal(fresh.item.key, a.item.key);
+  assert.equal(fresh.item.state, 'queued');
+  assert.equal(fresh.item.attempts, 0, 'attempts reset');
+  assert.equal(fresh.item.enqueuedAt, T0 + 86_400_000);
+  assert.equal(fresh.item.updatedAt, T0 + 86_400_000);
+  assert.equal(fresh.item.errorCategory, 'quota', 'errorCategory updated to the new failure');
+  assert.equal(s.processedKeys[a.item.key], undefined, 'done marker cleared');
+  assert.equal(s.queue.length, 1, 'one row per key — never a duplicate');
+  assert.equal(pendingCount(s), 1);
+
+  // A repeat echo of the same new failure while queued collapses (duplicate).
+  const again = enqueueResume(s, { sessionId: 'ses-1', force: true }, T0 + 86_401_000);
+  assert.equal(again.added, false);
+  assert.equal(again.reason, 'duplicate');
+  assert.equal(s.queue.length, 1);
+
+  // The reopened cycle settles again exactly once.
+  assert.equal(markResumed(s, a.item.key, T0 + 86_402_000), true);
+  assert.equal(s.processedKeys[a.item.key], 'done');
+  assert.equal(markResumed(s, a.item.key, T0 + 86_403_000), false);
+});
+
+test('forced reopen clears a carried lastError and reopens via the reopenDone helper', () => {
+  const s = createState(T0);
+  const a = enqueueResume(s, { sessionId: 'ses-1' }, T0);
+  a.item.lastError = 'resume-quota'; // residue from an earlier troubled cycle
+  markResumed(s, a.item.key, T0 + 1);
+  const r = reopenDone(s, a.item.key, 'rate-limit', T0 + 2);
+  assert.equal(r.reopened, true);
+  assert.equal(r.item.state, 'queued');
+  assert.equal(r.item.attempts, 0);
+  assert.equal(r.item.lastError, null, 'lastError cleared on reopen');
+  assert.equal(r.item.errorCategory, 'rate-limit');
+  assert.equal(s.processedKeys[queueKey('ses-1', null)], undefined);
+});
+
+test('force with a done marker but no surviving row enqueues one fresh row', () => {
+  const s = createState(T0);
+  s.processedKeys['ghost::'] = 'done';
+  const r = enqueueResume(s, { sessionId: 'ghost', force: true }, T0 + 5);
+  assert.equal(r.added, true);
+  assert.equal(s.queue.length, 1);
+  assert.equal(r.item.state, 'queued');
+  assert.equal(s.processedKeys['ghost::'], undefined, 'stale marker dropped');
+  assert.equal(pendingCount(s), 1);
+});
+
+test('clear path recomputes nextCheckAt for pending work; idle stays timer-cleared', () => {
+  const full = {
+    ok: true,
+    windows: {
+      daily: { usedPercent: 0, resetInSeconds: 86100 },
+      weekly: { usedPercent: 0, resetInSeconds: 427000 },
+      monthly: { usedPercent: 0, resetInSeconds: 1394000 },
+    },
+    jitter: jit,
+  };
+  // Pending queue: a stale nextCheckAt would strand the re-queued session on
+  // the ~30-min idle default; it must get a prompt release/re-check look.
+  const s = createState(T0);
+  applyFailure(s, quotaFailure(), T0, { jitter: jit });
+  enqueueResume(s, { sessionId: 'ses-1' }, T0 + 1);
+  applyStatus(s, full, T0 + 300_000);
+  assert.equal(s.blocked, false);
+  assert.equal(s.nextCheckAt, T0 + 300_000 + CLEAR_RELEASE_CHECK_MS);
+  assert.equal(s.pollBackoffLevel, 0);
+
+  // Idle: nothing pending → no polling (timer cleared, unchanged behavior).
+  const idle = createState(T0);
+  applyFailure(idle, quotaFailure(), T0, { jitter: jit });
+  applyStatus(idle, full, T0 + 300_000);
+  assert.equal(idle.blocked, false);
+  assert.equal(idle.nextCheckAt, null);
+});
+
+test('pollBackoffLevel is clamped from persisted state (never unbounded)', () => {
+  const raw = createState(T0);
+  raw.pollBackoffLevel = 999;
+  const restored = normalizeState(JSON.parse(JSON.stringify(raw)), T0 + 1);
+  assert.equal(restored.pollBackoffLevel, MAX_POLL_BACKOFF_LEVEL);
+  const sane = normalizeState(JSON.parse(JSON.stringify({ ...raw, pollBackoffLevel: 2 })), T0 + 2);
+  assert.equal(sane.pollBackoffLevel, 2);
+  const junk = normalizeState(JSON.parse(JSON.stringify({ ...raw, pollBackoffLevel: 'n/a' })), T0 + 3);
+  assert.equal(junk.pollBackoffLevel, 0);
 });
 
 test('queue persists through serialize/normalize (process restart)', () => {

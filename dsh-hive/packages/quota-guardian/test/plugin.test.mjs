@@ -414,3 +414,57 @@ test('a queued session is released after the breaker clears (no stranding)', asy
   assert.equal((await svc.status()).queuedCount, 0);
   for (const d of ctx._disposers) d();
 });
+
+test('a new quota failure after a done resume re-queues that session exactly once (WI-135 incident)', async () => {
+  // Live incident 2026-12-27: a session whose resume pointer was already done
+  // (resumed the previous day) was filtered as 'already-done' on the next
+  // day's quota failure, so it was never auto-resumed again.
+  isolatedState();
+  const ctx = makeCtx();
+  plugin.apply(ctx);
+  await tick();
+  const svc = ctx._provided.get('quotaGuardian');
+
+  // Block 1: queued, cleared, resumed — the row settles done.
+  await ctx._emit('agent/request-error', agentPayload('ses-reopen', { code: 'RATE_LIMIT', status: 429 }), async () => undefined);
+  await tick();
+  budgetResponse = { status: 200, body: sampleBudgets(0, 10, 20) };
+  const first = await svc.checkNow();
+  assert.equal(first.released.length, 1);
+  assert.equal((await svc.status()).queuedCount, 0);
+  const disk1 = JSON.parse(readFileSync(process.env.DSH_QUOTA_GUARDIAN_STATE, 'utf8'));
+  assert.equal(disk1.processedKeys['ses-reopen::'], 'done');
+
+  // Block 2 (the next day in production): a genuinely NEW quota failure for
+  // the same session must go back to the queue — exactly once. The failure is
+  // delivered through BOTH observers as in a real failed turn (request-error
+  // waterfall + the session/event turn/end record); the echo must fold into
+  // the duplicate filter, not enqueue twice.
+  await ctx._emit('agent/request-error', agentPayload('ses-reopen', { code: 'RATE_LIMIT', status: 429 }), async () => undefined);
+  await tick();
+  await ctx._emit('session/event', { id: 'ses-reopen' }, {
+    type: 'turn/end',
+    data: { turn: 2, provider: 'berget', reason: { kind: 'error', error: { code: 'RATE_LIMIT', status: 429, message: '429' } } },
+  });
+  await tick();
+  const st = await svc.status();
+  assert.equal(st.blocked, true);
+  assert.equal(st.queuedCount, 1, 'the done row re-entered the queue on the new block');
+  const disk2 = JSON.parse(readFileSync(process.env.DSH_QUOTA_GUARDIAN_STATE, 'utf8'));
+  const rows = disk2.queue.filter((q) => q.sessionId === 'ses-reopen');
+  assert.equal(rows.length, 1, 'one row per key — no duplicates');
+  assert.equal(rows[0].state, 'queued');
+  assert.equal(rows[0].attempts, 0, 'attempts reset on reopen');
+  assert.equal(rows[0].lastError, null);
+  assert.notEqual(rows[0].updatedAt, disk1.queue.find((q) => q.sessionId === 'ses-reopen').updatedAt, 'row re-stamped');
+  assert.equal(disk2.processedKeys['ses-reopen::'], undefined, 'done marker cleared');
+
+  // Clear again: the same session releases a second time, still exactly once.
+  budgetResponse = { status: 200, body: sampleBudgets(0, 10, 20) };
+  const second = await svc.checkNow();
+  assert.equal(second.released.length, 1);
+  assert.equal(second.released[0].sessionId, 'ses-reopen');
+  assert.equal(ctx._followups.filter((f) => f.id === 'ses-reopen').length, 2, 'resumed again through the same session, once each cycle');
+  assert.equal((await svc.checkNow()).released.length, 0, 'no duplicate rows linger after release');
+  for (const d of ctx._disposers) d();
+});

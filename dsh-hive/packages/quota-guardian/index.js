@@ -60,6 +60,7 @@ import {
   applyFailure,
   applyStatus,
   enqueueResume,
+  queueKey,
   markResumed,
   markFailed,
   pendingCount,
@@ -228,16 +229,27 @@ export function apply(ctx) {
     const merged = { ...disk };
     // sticky terminal state + newest row wins for a shared key
     const byKey = new Map(disk.queue.map((q) => [q.key, q]));
+    const reopenedKeys = new Set();
     for (const q of mine.queue) {
       const prev = byKey.get(q.key);
       if (!prev) { merged.queue.push(q); byKey.set(q.key, q); continue; }
-      if (prev.state === 'done' && q.state !== 'done') continue; // never regress a done row
+      if (prev.state === 'done' && q.state !== 'done') {
+        // Never regress a done row — except a REOPEN: a genuinely new quota
+        // failure re-stamps the row (reopenDone) strictly after the disk's
+        // settle. That newer epoch wins, and its stale done marker goes too.
+        const newerEpoch = (q.enqueuedAt ?? 0) > (prev.enqueuedAt ?? 0) && (q.updatedAt ?? 0) > (prev.updatedAt ?? 0);
+        if (!newerEpoch) continue;
+        byKey.set(q.key, q);
+        reopenedKeys.add(q.key);
+        continue;
+      }
       const rank = { cancelled: 0, done: 1, failed: 2, resuming: 3, queued: 4 };
       if ((rank[q.state] ?? 0) >= (rank[prev.state] ?? 0)) byKey.set(q.key, q);
       else if (prev.state === 'resuming' && q.state === 'done') byKey.set(q.key, q);
     }
     merged.queue = [...byKey.values()];
     merged.processedKeys = { ...disk.processedKeys, ...mine.processedKeys };
+    for (const key of reopenedKeys) delete merged.processedKeys[key];
     const mineNewer = (mine.status?.observedAt ?? 0) >= (disk.status?.observedAt ?? 0);
     for (const w of WINDOWS) {
       const d = disk.windows[w], m = mine.windows[w];
@@ -253,12 +265,21 @@ export function apply(ctx) {
       const blockedAtLatest = Math.max(m.blockedAt ?? 0, d.blockedAt ?? 0);
       const isCleared = clearedAt > 0 && clearedAt >= blockedAtLatest;
       if (isCleared) winner = { ...winner, blocked: false };
+      // blockedAt is per block EPOCH: a stamp older than the last observed
+      // clear belongs to a block that already ended. Taking the min across
+      // both copies let that stale stamp survive a re-block, so the clear
+      // seen after it kept counting as final and erased the new failure on
+      // save. Only stamps newer than the last clear compete for the min.
+      const epochStamps = [d.blockedAt, m.blockedAt].filter((t) => typeof t === 'number' && t > clearedAt);
+      const mergedBlockedAt = epochStamps.length > 0
+        ? Math.min(...epochStamps)
+        : [d.blockedAt, m.blockedAt].filter((t) => typeof t === 'number').reduce((a, b) => Math.max(a, b), null);
       merged.windows[w] = {
         ...d,
         blocked: winner.blocked === true,
         usedPercent: m.usedPercent ?? d.usedPercent,
         resetAt: m.resetAt ?? d.resetAt,
-        blockedAt: Math.min(d.blockedAt ?? Infinity, m.blockedAt ?? Infinity) === Infinity ? null : Math.min(d.blockedAt ?? Infinity, m.blockedAt ?? Infinity),
+        blockedAt: mergedBlockedAt,
         lastSuspectAt: Math.max(d.lastSuspectAt ?? 0, m.lastSuspectAt ?? 0) || null,
         lastResetSeenAt: Math.max(d.lastResetSeenAt ?? 0, m.lastResetSeenAt ?? 0) || null,
       };
@@ -484,16 +505,46 @@ export function apply(ctx) {
     });
     if (provider) state.provider = provider;
     if (sessionId) {
-      enqueueResume(state, {
+      // A live failure event is a genuinely NEW failure even when this
+      // session's resume pointer had already resumed (done): the old hard
+      // 'already-done' filter silently swallowed it, so a session resumed
+      // once could never be re-queued when quota failed again (live incident
+      // 2026-12-27: Helmsman session resumed 2026-12-26 20:58Z was never
+      // auto-resumed by the next day's daily-quota block).
+      //
+      // Deterministic force rule: force:true ONLY when this event arrived
+      // strictly AFTER the row's last transition (updatedAt, else
+      // enqueuedAt) — i.e. the failure is newer than what the row already
+      // consumed. A same-instant or older event stays filtered. The dual
+      // observers (agent/request-error + session/event turn/end) echo ONE
+      // failure within the failed turn, minutes before any release can
+      // settle the row again, so such echoes still fold into the ordinary
+      // 'duplicate' filter rather than double-enqueueing.
+      const workRef = typeof payload.workRef === 'string' ? payload.workRef : null;
+      const key = queueKey(sessionId, workRef);
+      const row = state.queue.find((q) => q.key === key) ?? null;
+      const settledAt = row && typeof row.updatedAt === 'number'
+        ? row.updatedAt
+        : row && typeof row.enqueuedAt === 'number' ? row.enqueuedAt : null;
+      const force = settledAt !== null && now > settledAt;
+      const enq = enqueueResume(state, {
         sessionId,
         provider,
         errorCategory: cat.category,
         turn: typeof turn === 'number' ? turn : null,
         step: typeof step === 'number' ? step : null,
         model: model ?? null,
-        workRef: typeof payload.workRef === 'string' ? payload.workRef : null,
+        workRef,
         idempotencyKey: typeof payload.idempotencyKey === 'string' ? payload.idempotencyKey : null,
+        force,
       }, now);
+      if (enq.reopened) {
+        log.info?.('[dsh-quota-guardian] re-opened done resume pointer for session %s (new quota failure)', sessionId);
+      } else if (!enq.added && enq.reason) {
+        // Silence here hid the 2026-12-27 incident: always say WHY an event
+        // did not queue (already-done / duplicate / missing-session).
+        log.info?.('[dsh-quota-guardian] enqueue filtered (%s) for session %s', enq.reason, sessionId);
+      }
     }
     await save();
     if (opened || pollTimer === null) {
@@ -1085,6 +1136,8 @@ export {
   applyFailure,
   applyStatus,
   enqueueResume,
+  reopenDone,
+  queueKey,
   planRelease,
   canRelease,
   publicStatus,
