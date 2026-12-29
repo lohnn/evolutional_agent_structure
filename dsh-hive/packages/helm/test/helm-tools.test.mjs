@@ -501,11 +501,40 @@ test("profile role routes merge and reject invalid routes", async () => {
   const tools={}; ctx.tools={register: def => {tools[def.name]=def; return () => {}}}
   const dispose=applyDefault(ctx,{roleRoutes:{"github-copilot":{worker:"github-copilot/claude-haiku-5.5@medium"}}})
   const e=exec("caller"); e.agent.options={provider:"github-copilot"}
-  await tools.helm_dispatch.execute({intent:"configured",workerDefault:true},e)
+  const out = await tools.helm_dispatch.execute({intent:"configured",workerDefault:true},e)
   assert.equal(captured[0].agentOptions.model,"claude-haiku-5.5")
+  assert.doesNotMatch(out, /roleRoutes config invalid/)
   dispose()
 })
 
+
+test("invalid roleRoutes logs safely, registers tools, and dispatches built-in routes with a notice", async () => {
+  const captured = []
+  const errors = []
+  const tools = {}
+  const ctx = baseCtx({
+    subagents: makeSubagents(captured),
+    logger: { info: () => {}, warn: () => {}, error: (message) => errors.push(message) },
+  })
+  ctx.tools = { register: (def) => { tools[def.name] = def; return () => {} } }
+  let publishedRoutes
+  ctx.provide = (name, value) => { assert.equal(name, "helmRoleRoutes"); publishedRoutes = value; return () => {} }
+  const dispose = applyDefault(ctx, { roleRoutes: {
+    "github-copilot": { coordinator: "github-copilot/overridden@high", worker: "sensitive-invalid-value" },
+  } })
+  assert.equal(publishedRoutes["github-copilot"].coordinator.model, "claude-sonnet-5.5")
+  assert.deepEqual(Object.keys(tools).sort(), ["helm_cancel", "helm_collect", "helm_dispatch", "helm_prompt", "helm_resume", "helm_status"])
+  assert.equal(errors.length, 1)
+  assert.match(errors[0], /roleRoutes.*route must be provider\/model/)
+  assert.doesNotMatch(errors[0], /sensitive-invalid-value|overridden/)
+  const e = exec("caller"); e.agent.options = { provider: "github-copilot" }
+  for (let i = 0; i < 2; i++) {
+    const out = await tools.helm_dispatch.execute({ intent: "invalid config" }, e)
+    assert.match(out, /roleRoutes config invalid → built-in routes/)
+    assert.deepEqual(captured[i].agentOptions, { provider: "github-copilot", model: "claude-sonnet-5.5", reasoningEffort: "medium" })
+  }
+  dispose()
+})
 
 test("Cordis publishes configured route service for peer consumers", async () => {
   const { Context } = await import("@deepseek-ai/cordis")

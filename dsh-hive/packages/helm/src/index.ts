@@ -86,7 +86,15 @@ function routeToAgentOptions(route: ModelRoute | undefined): Record<string, unkn
 // ── apply ────────────────────────────────────────────────────────────────────
 
 export function apply(ctx: HelmCtx, config: { roleRoutes?: unknown } = {}) {
-  const roleRoutes = mergeRoleRoutes(config.roleRoutes)
+  let roleRoutes: ReturnType<typeof mergeRoleRoutes>
+  let roleRoutesConfigError: string | undefined
+  try {
+    roleRoutes = mergeRoleRoutes(config.roleRoutes)
+  } catch (err) {
+    roleRoutesConfigError = err instanceof Error && err.message ? err.message : "invalid value"
+    ctx.logger?.error?.(`[helm] roleRoutes config invalid: ${roleRoutesConfigError}`)
+    roleRoutes = mergeRoleRoutes(undefined)
+  }
   const disposeRoutes = typeof ctx.provide === "function" ? ctx.provide("helmRoleRoutes" as never, roleRoutes as never) : undefined
   const log = (level: "info" | "warn" | "error", msg: string, extra?: Record<string, unknown>) =>
     ctx.logger?.[level]?.(msg, extra)
@@ -338,8 +346,8 @@ export function apply(ctx: HelmCtx, config: { roleRoutes?: unknown } = {}) {
           "",
           ...results.map((r) =>
             r.error
-              ? `- FAILED (${r.label}): ${r.error}`
-              : `- ${r.name ?? "?"} — childId ${r.childId} · preset ${r.preset}${r.model ? ` · route ${JSON.stringify(r.model)}` : ""}${r.overrideNote ?? ""}${r.anchorNote ?? ""} · "${r.label}"`,
+              ? `- FAILED (${r.label}): ${r.error}${roleRoutesConfigError ? " · roleRoutes config invalid → built-in routes" : ""}`
+              : `- ${r.name ?? "?"} — childId ${r.childId} · preset ${r.preset}${r.model ? ` · route ${JSON.stringify(r.model)}` : ""}${r.overrideNote ?? ""}${r.anchorNote ?? ""}${roleRoutesConfigError ? " · roleRoutes config invalid → built-in routes" : ""} · "${r.label}"`,
           ),
           "",
           "Steer with helm_prompt(childId, text); check with helm_status; collect with helm_collect(childId).",
