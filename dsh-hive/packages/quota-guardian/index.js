@@ -853,6 +853,7 @@ export function apply(ctx) {
       if (!gateKey) return { kind: 'allow' };
       const paused = !blockedKey;
       const bucket = state.buckets[gateKey];
+      const pauseWhy = paused ? (bucket.allowance && bucket.allowance.reason) || 'allowance-spent' : null;
       // Work reference: NEVER a prompt fragment. A prompt/brief/message text
       // is sensitive; the pointer carries only the tool name plus a short
       // stable hash of the argument set (no readable prompt content).
@@ -868,7 +869,7 @@ export function apply(ctx) {
       const now = Date.now();
       if (sessionId) {
         enqueueResume(state, {
-          sessionId, workRef, provider: providerOfBucketKey(gateKey), bucket: gateKey, errorCategory: paused ? 'allowance-spent' : 'quota-gated',
+          sessionId, workRef, provider: providerOfBucketKey(gateKey), bucket: gateKey, errorCategory: paused ? pauseWhy : 'quota-gated',
           idempotencyKey: `gate:${toolName}:${workRef}`,
         }, now);
         await save();
@@ -883,7 +884,7 @@ export function apply(ctx) {
       const blockedModels = Object.keys(bucket.modelConstraints || {}).filter((m) => bucket.modelConstraints[m]?.blocked);
       const idempotencyKey = `gate:${toolName}:${workRef}`;
       const reason = paused
-        ? `queued: quota-guardian parked this ${toolName} call because the personal allowance for ${gateKey} is spent (paused); ` +
+        ? `queued: quota-guardian parked this ${toolName} call because the personal allowance for ${gateKey} is ${pauseWhy === 'allowance-unknown' ? 'unreadable for too long (paused)' : 'spent (paused)'}; ` +
           'no session was started; the pointer is in the durable queue and will resume automatically when the allowance resets or is raised ' +
           '(status: GET /api/quota-guardian/status).'
         : `queued: quota-guardian parked this ${toolName} call while quota is blocked for ${gateKey} (${[...blockedWindows, ...blockedModels].join(', ') || 'model constraint'}); ` +

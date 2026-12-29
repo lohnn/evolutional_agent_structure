@@ -294,8 +294,13 @@ export function sanitizeAllowance(a) {
     errorCategory: typeof src.errorCategory === 'string' ? src.errorCategory.slice(0, 40) : null,
     observedAt: finiteOrNull(src.observedAt),
     lastOkAt: finiteOrNull(src.lastOkAt),
+    firstUnreadableAt: finiteOrNull(src.firstUnreadableAt),
   }
 }
+
+/** Unreadable for longer than this (continuously, since the last good read)
+ *  pauses the bucket with reason 'allowance-unknown'. */
+export const UNREADABLE_PAUSE_MS = 30 * 60_000
 
 export function allowanceReserve(entitlement, reserveFraction = DEFAULT_RESERVE_FRACTION) {
   const frac = typeof reserveFraction === 'number' && Number.isFinite(reserveFraction) && reserveFraction >= 0 && reserveFraction <= 1
@@ -305,6 +310,12 @@ export function allowanceReserve(entitlement, reserveFraction = DEFAULT_RESERVE_
 
 export function isPaused(b) {
   return !!(b && b.allowance && b.allowance.paused === true)
+}
+
+/** Epoch ms since which the allowance has been unreadable (null when readable or never tried). */
+export function unreadableSinceMs(b) {
+  const a = b && b.allowance
+  return a && a.known === false && typeof a.firstUnreadableAt === 'number' ? a.firstUnreadableAt : null
 }
 
 /** Allowance state label: 'paused' | 'ok' | 'allowance-unknown' | null (no allowance adapter). */
@@ -318,9 +329,14 @@ export function allowanceState(b) {
 /**
  * Apply a normalized allowance snapshot ({ok, allowance:{entitlement,used,
  * remaining,resetAt,overageCount,unlimited}}) to one bucket.
- *  - remaining <= reserve, or overage already counted -> paused ('allowance-spent')
+ *  - remaining <= reserve -> paused ('allowance-spent'). Overage is a pause
+ *    signal ONLY when remaining is absent: a raised allowance with overage
+ *    already counted but headroom left is not paused.
  *  - headroom (or reset / raised entitlement) -> unpaused; the next release is a canary
- *  - unreadable -> never claims headroom: unknown, and an existing pause STICKS
+ *  - unreadable -> never claims headroom. An existing pause STICKS. A bucket
+ *    unreadable continuously for more than UNREADABLE_PAUSE_MS pauses with
+ *    reason 'allowance-unknown'. firstUnreadableAt is kept across restarts and
+ *    reset by any successful read.
  */
 export function applyAllowance(state, b, snap, now = Date.now(), policy = {}) {
   const prev = b.allowance ? sanitizeAllowance(b.allowance) : sanitizeAllowance({})
@@ -329,15 +345,25 @@ export function applyAllowance(state, b, snap, now = Date.now(), policy = {}) {
   state.updatedAt = now
   const al = snap && snap.ok === true && snap.allowance && typeof snap.allowance === 'object' ? snap.allowance : null
   if (!al) {
+    // The unreadable run starts at the first failure after the last good read.
+    const firstUnreadableAt = prev.known === false && prev.firstUnreadableAt !== null ? prev.firstUnreadableAt : now
+    const longUnknown = now - firstUnreadableAt > UNREADABLE_PAUSE_MS
+    const paused = wasPaused || longUnknown
+    let reason = null
+    if (longUnknown) reason = 'allowance-unknown'
+    else if (wasPaused) reason = prev.reason ?? 'allowance-spent'
+    else reason = 'allowance-unknown'
     b.allowance = {
       ...prev,
-      paused: wasPaused,
+      paused,
       known: false,
-      reason: wasPaused ? 'allowance-spent' : 'allowance-unknown',
+      reason,
       errorCategory: typeof snap?.errorCategory === 'string' ? snap.errorCategory : 'poll-error',
       observedAt: now,
+      firstUnreadableAt,
     }
-    return { paused: wasPaused, changed: false, known: false }
+    if (!wasPaused && paused) b.canaryPending = false
+    return { paused, changed: paused !== wasPaused, known: false }
   }
   const entitlement = finiteOrNull(al.entitlement)
   const used = finiteOrNull(al.used)
@@ -346,11 +372,15 @@ export function applyAllowance(state, b, snap, now = Date.now(), policy = {}) {
   const unlimited = al.unlimited === true
   const reserve = allowanceReserve(entitlement, policy.reserveFraction)
   const overage = finiteOrNull(al.overageCount)
-  if (!unlimited && (entitlement === null || remaining === null)) {
-    // Parsed but not interpretable: same as unreadable.
+  if (!unlimited && remaining === null && !(overage !== null && overage > 0)) {
+    // Parsed but not interpretable (no remaining, nothing counted as overage):
+    // same as unreadable.
     return applyAllowance(state, b, { ok: false, errorCategory: 'bad-shape' }, now, policy)
   }
-  const spent = !unlimited && (remaining <= reserve || (overage !== null && overage > 0))
+  if (!unlimited && remaining !== null && entitlement === null) {
+    return applyAllowance(state, b, { ok: false, errorCategory: 'bad-shape' }, now, policy)
+  }
+  const spent = !unlimited && (remaining !== null ? remaining <= reserve : true)
   b.allowance = {
     paused: spent,
     known: true,
@@ -362,6 +392,7 @@ export function applyAllowance(state, b, snap, now = Date.now(), policy = {}) {
     errorCategory: null,
     observedAt: now,
     lastOkAt: now,
+    firstUnreadableAt: null,
   }
   if (wasPaused && !spent) {
     b.canaryPending = true
@@ -1042,6 +1073,8 @@ export function publicBucketStatus(state, b, now = Date.now(), { canaryOnly = fa
     recovery: canaryOnly ? 'canary' : 'status',
     gate: b.blocked === true ? 'blocked' : (isPaused(b) ? 'paused' : 'open'),
     allowanceState: allowanceState(b),
+    allowanceReason: b.allowance && b.allowance.paused ? (b.allowance.reason ?? null) : null,
+    unreadableSinceMs: unreadableSinceMs(b),
     allowance: b.allowance ? sanitizeAllowance(b.allowance) : null,
     canRelease: b.blocked ? false : canRelease(state, now, { statusFreshMs: Infinity, bucket: b, canaryOnly }).ok,
   }

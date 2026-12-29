@@ -5,7 +5,8 @@ import { writeFileSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { home, TOKEN, plugin, tick, copilotBody, makeWorld, boot, dispatchCopilot } from './copilot-harness.mjs';
 import { copilotAdapter, normalizeCopilotAllowance } from '../adapters.js';
-import { createState, getBucket, applyAllowance, allowanceState, isPaused, allowanceReserve, canRelease, enqueueResume } from '../core.js';
+import { createState, getBucket, applyAllowance, allowanceState, isPaused, allowanceReserve, canRelease, enqueueResume, normalizeState } from '../core.js';
+import { createOverrideStore } from '../override.js';
 
 const POLICY = join(home, '.dsh', 'quota-guardian-policy.json');
 const snapOf = (o) => ({ ok: true, allowance: normalizeCopilotAllowance(copilotBody(o)) });
@@ -64,13 +65,78 @@ test('policy: pause when remaining <= reserve; no pause with headroom', () => {
   assert.deepEqual([b.allowance.entitlement, b.allowance.used, b.allowance.remaining], [300, 297, 3]);
 });
 
-test('policy: custom reserveFraction and an already-counted overage both pause', () => {
-  let { st, b } = stateWith();
+test('policy: custom reserveFraction pauses at the custom reserve', () => {
+  const { st, b } = stateWith();
   applyAllowance(st, b, snapOf({ entitlement: 300, remaining: 30 }), 2000, { reserveFraction: 0.1 });
   assert.equal(isPaused(b), true);
-  ({ st, b } = stateWith());
+});
+
+test('policy: overage with headroom left is NOT a pause; a paused bucket releases via canary', () => {
+  const { st, b } = stateWith();
   applyAllowance(st, b, snapOf({ entitlement: 300, remaining: 200, overage: 2 }), 2000);
+  assert.equal(isPaused(b), false, 'remaining is authoritative when present');
+  assert.equal(allowanceState(b), 'ok');
+  applyAllowance(st, b, snapOf({ entitlement: 300, remaining: 0 }), 3000);
   assert.equal(isPaused(b), true);
+  applyAllowance(st, b, snapOf({ entitlement: 300, remaining: 150, overage: 2 }), 4000);
+  assert.equal(isPaused(b), false);
+  assert.equal(b.canaryPending, true, 'release goes through the canary path');
+});
+
+test('policy: overage with remaining absent pauses (the only spent signal left)', () => {
+  const { st, b } = stateWith();
+  const body = { quota_snapshots: { premium_interactions: { entitlement: 300, overage_count: 4, unlimited: false } } };
+  const snap = { ok: true, allowance: normalizeCopilotAllowance(body) };
+  assert.equal(snap.allowance.remaining, null);
+  applyAllowance(st, b, snap, 2000);
+  assert.equal(isPaused(b), true);
+  assert.equal(b.allowance.reason, 'allowance-spent');
+  assert.equal(b.allowance.known, true);
+  // no overage and no remaining is still uninterpretable, i.e. unreadable
+  const bare = { quota_snapshots: { premium_interactions: { entitlement: 300, unlimited: false } } };
+  assert.equal(normalizeCopilotAllowance(bare), null);
+});
+
+test('policy: unreadable 29 min does not pause; 31 min pauses with allowance-unknown', () => {
+  const { st, b } = stateWith();
+  applyAllowance(st, b, { ok: false, errorCategory: 'network' }, 10_000);
+  applyAllowance(st, b, { ok: false, errorCategory: 'network' }, 10_000 + 29 * 60_000);
+  assert.equal(isPaused(b), false);
+  assert.equal(allowanceState(b), 'allowance-unknown');
+  assert.equal(b.allowance.firstUnreadableAt, 10_000);
+  applyAllowance(st, b, { ok: false, errorCategory: 'network' }, 10_000 + 31 * 60_000);
+  assert.equal(isPaused(b), true);
+  assert.equal(b.allowance.reason, 'allowance-unknown');
+  assert.equal(allowanceState(b), 'paused');
+  assert.equal(b.allowance.firstUnreadableAt, 10_000, 'the run keeps its start');
+});
+
+test('policy: a successful read resets the unreadable run and releases an unknown pause at headroom', () => {
+  const { st, b } = stateWith();
+  applyAllowance(st, b, { ok: false, errorCategory: 'auth' }, 10_000);
+  applyAllowance(st, b, { ok: false, errorCategory: 'auth' }, 10_000 + 31 * 60_000);
+  assert.equal(isPaused(b), true);
+  applyAllowance(st, b, snapOf({ entitlement: 300, remaining: 0 }), 50_000 + 31 * 60_000);
+  assert.equal(isPaused(b), true, 'read succeeds but still spent: stays paused');
+  assert.equal(b.allowance.reason, 'allowance-spent');
+  assert.equal(b.allowance.firstUnreadableAt, null);
+  applyAllowance(st, b, snapOf({ entitlement: 300, remaining: 200 }), 60_000 + 31 * 60_000);
+  assert.equal(isPaused(b), false);
+  assert.equal(b.canaryPending, true);
+  // a fresh unreadable run restarts the 30-minute clock from its own first failure
+  applyAllowance(st, b, { ok: false, errorCategory: 'auth' }, 100_000 + 31 * 60_000);
+  assert.equal(isPaused(b), false, 'new run: no pause yet');
+  assert.equal(b.allowance.firstUnreadableAt, 100_000 + 31 * 60_000);
+});
+
+test('policy: firstUnreadableAt survives a persisted round trip (restart)', () => {
+  const { st, b } = stateWith();
+  applyAllowance(st, b, { ok: false, errorCategory: 'network' }, 10_000);
+  const back = normalizeState(JSON.parse(JSON.stringify(st)), 99_000);
+  const b2 = getBucket(back, 'github-copilot');
+  assert.equal(b2.allowance.firstUnreadableAt, 10_000);
+  applyAllowance(back, b2, { ok: false, errorCategory: 'network' }, 10_000 + 31 * 60_000);
+  assert.equal(isPaused(b2), true, 'the run started before the restart still counts');
 });
 
 test('policy: raised entitlement or reset lifts the pause and arms a canary', () => {
@@ -262,4 +328,111 @@ test('plugin: reserveFraction comes from the operator policy file; invalid file 
   assert.equal((await ctx._provided.get('quotaGuardian').status()).buckets['github-copilot'].policy.reserveFraction, 0.01);
   await ctx.dispose();
   writeFileSync(POLICY, JSON.stringify({ version: 1, copilot: {} }));
+});
+
+// ── plugin: allowance-unknown (unreadable > 30 min) ─────────────────────────
+
+test('plugin: unreadable allowance pauses as allowance-unknown after 30 min, releases on a good read, rehydrates', async () => {
+  const w = makeWorld(); w.body = copilotBody({ entitlement: 300, remaining: 200 });
+  const ctx = await boot(w);
+  const svc = ctx._provided.get('quotaGuardian');
+  // base the fake clock on real time: the leader lease and background timers use Date.now()
+  const T = Date.now();
+  w.now = T;
+  await svc.checkNow();
+  assert.equal((await svc.status()).buckets['github-copilot'].gate, 'open');
+  await dispatchCopilot(ctx, 'sess-U');
+  // the run starts at the first FAILED poll, one minute after the good read
+  w.mode = 'throw';
+  w.now = T + 60_000;
+  await svc.checkNow();
+  w.now = T + 30 * 60_000; // 29 min unreadable
+  await svc.checkNow();
+  let b = (await svc.status()).buckets['github-copilot'];
+  assert.equal(b.gate, 'open', '29 min unreadable: no pause');
+  assert.equal(b.allowanceState, 'allowance-unknown');
+  w.now = T + 32 * 60_000; // 31 min unreadable
+  await svc.checkNow();
+  b = (await svc.status()).buckets['github-copilot'];
+  assert.equal(b.gate, 'paused');
+  assert.equal(b.allowanceReason, 'allowance-unknown');
+  assert.equal(b.unreadableSinceMs, T + 60_000, 'start of the run is the first failed poll');
+  const raw = JSON.stringify(await svc.status());
+  assert.equal(raw.includes(TOKEN), false);
+  // recovery on this live instance: the endpoint reads again with headroom
+  w.mode = 'ok';
+  w.now = T + 40 * 60_000;
+  await svc.checkNow();
+  b = (await svc.status()).buckets['github-copilot'];
+  assert.equal(b.gate, 'open');
+  assert.equal(b.unreadableSinceMs, null);
+  assert.equal(b.allowanceReason, null);
+  // a fresh unreadable run from here must not pause before its own 30 min
+  w.mode = 'throw';
+  w.now = T + 41 * 60_000;
+  await svc.checkNow();
+  assert.equal((await svc.status()).buckets['github-copilot'].gate, 'open');
+  w.now = T + 72 * 60_000;
+  await svc.checkNow();
+  assert.equal((await svc.status()).buckets['github-copilot'].gate, 'paused');
+  w.mode = 'ok';
+  w.now = T + 73 * 60_000;
+  await svc.checkNow();
+  assert.equal((await svc.status()).buckets['github-copilot'].gate, 'open');
+  // a new unreadable run starts at its first failed poll (T+74m); it is 36 min old at T+110m
+  w.mode = 'throw';
+  w.now = T + 74 * 60_000;
+  await svc.checkNow();
+  w.now = T + 110 * 60_000;
+  await svc.checkNow();
+  assert.equal((await svc.status()).buckets['github-copilot'].gate, 'paused');
+  await ctx.dispose();
+  // the lease is released by the old instance on dispose; let that write land first
+  await tick(300);
+  const ctx2 = (await import('./copilot-harness.mjs')).makeCtx(w);
+  plugin.apply(ctx2);
+  await tick(80);
+  const svc2 = ctx2._provided.get('quotaGuardian');
+  b = (await svc2.status()).buckets['github-copilot'];
+  assert.equal(b.gate, 'paused', 'rehydrated allowance-unknown pause');
+  assert.equal(b.unreadableSinceMs, T + 74 * 60_000, 'firstUnreadableAt kept across restart');
+  assert.equal((await dispatchCopilot(ctx2, 'sess-U2')).kind, 'deny');
+  await ctx2.dispose();
+});
+
+test('plugin: an operator bucket grant passes the allowance-unknown pause; a session grant passes one session', async () => {
+  const w = makeWorld(); w.body = copilotBody({ entitlement: 300, remaining: 200 });
+  const ctx = await boot(w);
+  const svc = ctx._provided.get('quotaGuardian');
+  const T2 = Date.now();
+  w.now = T2;
+  await svc.checkNow();
+  w.mode = 'throw';
+  w.now = T2 + 60_000;
+  await svc.checkNow();
+  w.now = T2 + 32 * 60_000;
+  await svc.checkNow();
+  assert.equal((await svc.status()).buckets['github-copilot'].gate, 'paused');
+  const store = createOverrideStore({ clock: () => w.now });
+  await store.grant({ bucket: 'github-copilot', scope: { kind: 'session', sessionId: 'sess-G' } });
+  assert.notEqual((await dispatchCopilot(ctx, 'sess-G')).kind, 'deny', 'session grant passes');
+  assert.equal((await dispatchCopilot(ctx, 'sess-other')).kind, 'deny', 'other sessions still gated');
+  await store.grant({ bucket: 'github-copilot', scope: { kind: 'hours', hours: 1 } });
+  assert.notEqual((await dispatchCopilot(ctx, 'sess-other')).kind, 'deny', 'bucket grant passes everyone');
+  await ctx.dispose();
+});
+
+test('plugin: overage_count with remaining absent pauses; with remaining present it does not', async () => {
+  const w = makeWorld();
+  w.body = { quota_snapshots: { premium_interactions: { entitlement: 300, overage_count: 3, unlimited: false } } };
+  const ctx = await boot(w);
+  const svc = ctx._provided.get('quotaGuardian');
+  await svc.checkNow();
+  assert.equal((await svc.status()).buckets['github-copilot'].gate, 'paused');
+  await ctx.dispose();
+  const w2 = makeWorld(); w2.body = copilotBody({ entitlement: 300, remaining: 250, overage: 3 });
+  const ctx2 = await boot(w2);
+  await ctx2._provided.get('quotaGuardian').checkNow();
+  assert.equal((await ctx2._provided.get('quotaGuardian').status()).buckets['github-copilot'].gate, 'open');
+  await ctx2.dispose();
 });

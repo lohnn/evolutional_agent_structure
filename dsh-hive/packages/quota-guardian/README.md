@@ -232,8 +232,11 @@ never refreshed, written, logged or stored). The personal allowance is whatever
 `entitlement` the endpoint reports (an admin can change it), not a constant.
 
 When `remaining <= reserve` (`reserve = max(0, reserveFraction * entitlement)`,
-default fraction `0.01`) or an overage has already been counted, the bucket is
-**paused** with reason `allowance-spent`: the gated tool families (spawns,
+default fraction `0.01`), the bucket is **paused** with reason `allowance-spent`.
+A counted `overage_count > 0` is a pause signal only when `remaining` is absent
+from the response; when `remaining` is present it is authoritative, so an
+overage with headroom left does not pause (and lifts a pause through the normal
+canary release). The gated tool families (spawns,
 dispatches, resumes, scheduled runs) are queued as work pointers, exactly like a
 block. Paused is distinct from **blocked** (a real 429): a 429 keeps its
 Retry-After + canary recovery and is never lifted by an override. Manual operator
@@ -245,15 +248,25 @@ and every 15 min when idle (leader process only). A raised entitlement or a rese
 the normal path: one canary, then gradual, each session once.
 
 If the endpoint cannot be read (no token, 401, network, unrecognized shape) the
-status says `allowance-unknown`: no new pause is created and no headroom is
-claimed; a bucket that was paused stays paused.
+status says `allowance-unknown` and no headroom is claimed. A read failure is
+transient by default: no new pause is created, and a bucket that was paused stays
+paused (`allowance-spent`). The guardian records `firstUnreadableAt`, the time of
+the first failed poll since the last good read, in the bucket's allowance record
+(persisted, so it survives a restart). If the allowance has been unreadable
+continuously for **more than 30 minutes** the bucket pauses with reason
+`allowance-unknown`, distinct from `allowance-spent`. Status shows the pause
+reason as `allowanceReason` and the start of the unreadable run as
+`unreadableSinceMs` (epoch ms, or `null` when readable). The first successful
+read resets the run: the pause releases as soon as `remaining > reserve`, and
+stays on `allowance-spent` while the allowance is still spent. An operator grant
+passes an `allowance-unknown` pause the same way it passes `allowance-spent`.
 
 Policy file (operator-owned, optional; absent or invalid means defaults, no env):
 `~/.dsh/quota-guardian-policy.json` -> `{"version":1,"copilot":{"reserveFraction":0.01}}`.
 
 ### Operator override
 
-A grant lets a paused (allowance-spent) bucket through the gate while active.
+A grant lets a paused bucket (`allowance-spent` or `allowance-unknown`) through the gate while active.
 Stored in `~/.dsh/quota-guardian-override.json` (0600, versioned, atomic writes):
 `{id, bucket, scope, grantedAt, expiresAt}` with scope `{kind:'hours',hours}`,
 `{kind:'until-reset'}` or `{kind:'session',sessionId}`. Maximum 24 h; `until-reset`

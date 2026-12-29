@@ -64,7 +64,11 @@ export function normalizeCopilotAllowance(body, now = Date.now()) {
   let used = creditsUsed
   if (used === null && entitlement !== null && remaining !== null) used = Math.max(0, entitlement - remaining)
   if (remaining === null && entitlement !== null && used !== null) remaining = Math.max(0, entitlement - used)
-  if (!unlimited && (entitlement === null || remaining === null)) return null
+  const overage = num(snap.overage_count)
+  // Remaining is what the pause policy reads. Without it, a counted overage is
+  // the only spent signal left, so that shape is still interpreted.
+  const overageOnly = remaining === null && overage !== null && overage > 0
+  if (!unlimited && !overageOnly && (entitlement === null || remaining === null)) return null
   let resetAt = null
   if (typeof body.quota_reset_date_utc === 'string') {
     const t = Date.parse(body.quota_reset_date_utc)
@@ -72,7 +76,7 @@ export function normalizeCopilotAllowance(body, now = Date.now()) {
   }
   return {
     entitlement, used, remaining, resetAt, unlimited,
-    overageCount: num(snap.overage_count),
+    overageCount: overage,
     overagePermitted: snap.overage_permitted === true,
     tokenBasedBilling: snap.token_based_billing === true,
   }
