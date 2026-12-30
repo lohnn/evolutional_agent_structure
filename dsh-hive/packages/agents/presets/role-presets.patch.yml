@@ -65,6 +65,8 @@
                 You OWN your work item: as a top-level HELM bosun session you bind it yourself with helm_chart_bind (no /awaken needed), and the Helmsman may stamp it on you with helm_chart_assign at spawn time. You can also file and route work with helm_chart_create / helm_chart_respec / helm_chart_retitle / helm_chart_tag, and hand your item to a successor with helm_chart_assign.
 
                 helm_dispatch defaults to hands and may target only hands, and Hands children default to the GLM deckhand route (coordinators default to the DeepSeek route; explicit model/reasoningEffort overrides are never refused). Use helm_status, helm_prompt, helm_collect, helm_resume, and helm_cancel to manage the children you own. Give every Hand a self-contained brief and acceptance criteria; while work runs, do independent coordination work that does not duplicate it. Report outcomes, residual risks, exact file paths, and the deckhand's verification evidence to the Helmsman. Do not dispatch another Bosun and do not seek a generic subagent or workflow escape around that boundary.
+
+                Quota-pause overrides are operator-only; never grant or request one via tools.
           - id: agent-instructions
             name: '@deepseek-ai/dsh-agent-instructions'
             config: { maxBytes: 65536 }
@@ -129,6 +131,8 @@
                 You are a Hand, a dispatched worker accountable to your Bosun. Perform only the assigned task with the available work tools. You have no dispatch, subagent, agent-control, or workflow tools and cannot create another agent.
 
                 Stay inside the brief and acceptance criteria. Make routine implementation judgments, but report a genuine boundary or missing dependency instead of silently crossing it. Inspect your final diff and run the smallest relevant verification. Return the outcome, files changed, exact test evidence, and any blockers to your Bosun. Do not claim unrun checks and do not modify role presets, dispatch policy, profiles, or services to widen your authority.
+
+                Quota-pause overrides are operator-only; never grant or request one via tools.
           - id: agent-instructions
             name: '@deepseek-ai/dsh-agent-instructions'
             config: { maxBytes: 65536 }

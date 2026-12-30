@@ -275,9 +275,12 @@ grants are pruned. Every grant, revoke and expiry appends a line (ids, bucket,
 scope kind, timestamps; no secrets or prompt text) to
 `~/.dsh/quota-guardian-audit.jsonl` (0600). Status lists active grants per bucket.
 
-**The operator CLI is the only grant path.** `dsh-hive/scripts/quota-override.mjs`
-(plain node, no dependencies) shares this module's store, so validation, the 24 h
-cap, atomic 0600 writes and the audit line are the same code the plugin reads:
+**Grants come from the web UI or the CLI.** Operator decision: there is no lock on
+granting. The "Quota guardian" tab (beside the Copilot tab of the usage panel,
+shipped as `client.js`) grants and revokes over the same-origin route below. The
+CLI `dsh-hive/scripts/quota-override.mjs` (plain node, no dependencies) stays as
+an alternative. Both use this module's store, so validation, the 24 h cap, atomic
+0600 writes, the cross-process lock and the audit line are the same code:
 
 ```
 node dsh-hive/scripts/quota-override.mjs grant --bucket github-copilot --hours 2
@@ -296,25 +299,27 @@ node dsh-hive/scripts/quota-override.mjs show
 - Seams for tests and unusual layouts: `DSH_QUOTA_GUARDIAN_OVERRIDE`,
   `DSH_QUOTA_GUARDIAN_AUDIT`, `DSH_QUOTA_GUARDIAN_STATE`.
 
-**HTTP cannot create a grant.** `/api/quota-guardian/override` serves only:
+**HTTP route.** `/api/quota-guardian/override`:
 
 - `GET`: sanitized active grants (id, bucket, scope, timestamps).
-- `DELETE ?id=`: revoke one grant. This is the safe direction. It requires a
-  browser `Origin` equal to `Host` plus `x-quota-guardian-operator: 1`; a request
-  without `Origin` or from another origin is rejected 403.
-- Anything else, `POST` included, returns `405`. No code path in the plugin calls
-  `grant()`.
+- `POST` body `{bucket, scope}` with scope `{kind:'hours',hours}`,
+  `{kind:'until-reset'}` or `{kind:'session',sessionId}`: creates a grant (24 h cap,
+  audit line). Returns `{ok:true, grant}`; a bad bucket or scope is 400.
+- `DELETE ?id=`: revoke one grant.
+- `POST` and `DELETE` require a browser `Origin` equal to `Host`; a missing or
+  foreign `Origin` is rejected 403. Other methods return 405.
 
-**Why grants live outside HTTP and the workspace.** The grant file sits under
-`~/.dsh`, which is outside the hands workspace-write sandbox, so an agent's file
-tools cannot write it. An agent can reach the HTTP surface, so the surface gets no
-grant verb at all. Header or Origin checks alone would not stop an agent that
-shells out with `curl` and sets both headers.
+**What controls this.** Granting is deliberately not locked away from agents: an
+agent that holds a browser cookie or has shell access as the operator user could
+still grant (HTTP, the CLI, or writing the file). The control is that every grant,
+revoke and expiry is audited, active grants are visible in status and in the tab,
+and every grant is capped at 24 h. The agent-facing deny message says only that
+automated work is paused by quota and the operator decides; it does not mention
+grants, the route or the CLI.
 
 A grant takes effect at the next gate call (the file is re-read on every gate
 call). A queued session is released on the guardian's next release tick, which
 runs about once a minute while work is queued behind a paused bucket.
 
-**These are convenience fences, not a security boundary.** A process running as
-the operator user with shell access can still write the file directly. The audit
-trail and the grant visibility in status are the control.
+**The same-origin check is a convenience fence, not a security boundary.** See
+"What controls this" above: audit and status visibility are the control.

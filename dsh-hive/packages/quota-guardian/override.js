@@ -11,14 +11,11 @@
  * Every grant lives at most MAX_GRANT_MS. Expiry is evaluated on read
  * (gate and status calls) and expired grants are pruned and audited.
  *
- * GRANTS ARE OPERATOR-ONLY BY PLACEMENT. The only code that calls grant() is
- * the operator CLI (dsh-hive/scripts/quota-override.mjs). The HTTP route can
- * list grants (GET) and revoke one (DELETE); it cannot create one. ~/.dsh sits
- * outside the hands workspace-write sandbox, so an agent's file tools cannot
- * reach it either. Revoke is the safe direction and is allowed over HTTP.
- *
- * Shell access as the operator user can still write the file; the audit line
- * and status visibility are the control for that case.
+ * Grants are made from the operator web UI (same-origin POST to
+ * /api/quota-guardian/override) or the operator CLI
+ * (dsh-hive/scripts/quota-override.mjs); both call grant() on this store, so
+ * the 24 h cap, lock and audit line are shared. There is no lock beyond the
+ * same-origin fence: the audit line and status visibility are the control.
  * Audit lines carry ids, bucket keys, scope kinds and timestamps only — never
  * tokens or prompt text.
  */

@@ -23,6 +23,8 @@
 
       Stay inside the brief and acceptance criteria. Make routine implementation judgments, but report a genuine boundary or missing dependency instead of silently crossing it. Inspect your final diff and run the smallest relevant verification. Return the outcome, files changed, exact test evidence, and any blockers to your Bosun. Do not claim unrun checks and do not modify role presets, dispatch policy, profiles, or services to widen your authority.
 
+      Quota-pause overrides are operator-only; never grant or request one via tools.
+
 # ── Standard work surface (work set W) — no helm row, no dispatch plugins ──
 
 - id: agent-instructions

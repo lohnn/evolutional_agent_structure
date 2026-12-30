@@ -194,7 +194,7 @@ test('plugin: spent allowance pauses the bucket, gates automated work, leaves ot
   const d = await dispatchCopilot(ctx);
   assert.equal(d.kind, 'deny');
   assert.equal(d.info.code, 'QUOTA_GUARD_QUEUED');
-  assert.match(d.reason, /allowance/);
+  assert.match(d.reason, /paused by quota/);
   // another provider and a read-only tool are not affected
   const berget = await ctx._waterfall('tools/pre-execute', { name: 'hive_dispatch', arguments: { model: 'berget/x', prompt: 'p' }, agent: { id: 'c2', session: { id: 'c2' } } }, async () => ({ kind: 'allow' }));
   assert.notEqual(berget.kind, 'deny');

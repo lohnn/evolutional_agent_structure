@@ -89,19 +89,74 @@ test('grantCovers: session scope applies only to that session', () => {
 
 // ── routes ───────────────────────────────────────────────────────────────────
 
-test('routes: POST is 405 and never creates a grant; no grant route body path exists', async () => {
-  const { ctx } = await pausedCtx();
-  const body = { bucket: 'github-copilot', scope: { kind: 'hours', hours: 1 } };
-  for (const headers of [operator, { host: HOST, origin: `http://${HOST}` }, {}]) {
-    const r = await callRoute(ctx, '/api/quota-guardian/override', { method: 'POST', headers, body });
-    assert.equal(r.status, 405);
-    assert.equal(r.json.reason, 'method-not-allowed');
-  }
-  assert.equal(existsSync(OVERRIDE) && JSON.parse(readFileSync(OVERRIDE, 'utf8')).grants.length, 0, 'no grant file entry');
-  assert.equal((await dispatchCopilot(ctx)).kind, 'deny', 'still paused');
-  const put = await callRoute(ctx, '/api/quota-guardian/override', { method: 'PUT', headers: operator, body });
+const FORBIDDEN = /override|grant|quota-override|\/api\/quota-guardian/i;
+const post = (ctx, body, headers = { host: HOST, origin: `http://${HOST}` }) =>
+  callRoute(ctx, '/api/quota-guardian/override', { method: 'POST', headers, body });
+
+test('routes: POST grants same-origin (audited, same store); cross-origin/no-Origin 403; other methods 405', async () => {
+  const { ctx, svc } = await pausedCtx();
+  const before = auditLines().length;
+  assert.equal((await dispatchCopilot(ctx)).kind, 'deny', 'paused first');
+  const r = await post(ctx, { bucket: 'github-copilot', scope: { kind: 'hours', hours: 2 } });
+  assert.equal(r.status, 200);
+  assert.equal(r.json.ok, true);
+  assert.deepEqual(Object.keys(r.json.grant).sort(), ['bucket', 'expiresAt', 'grantedAt', 'id', 'scope']);
+  const stored = JSON.parse(readFileSync(OVERRIDE, 'utf8')).grants;
+  assert.equal(stored.length, 1);
+  assert.equal(stored[0].id, r.json.grant.id);
+  const audit = auditLines().slice(before);
+  assert.equal(audit.length, 1);
+  assert.equal(audit[0].event, 'grant');
+  assert.equal(audit[0].bucket, 'github-copilot');
+  assert.equal((await dispatchCopilot(ctx)).kind, 'allow', 'grant lifts the pause');
+  assert.equal((await svc.status()).overrides.length, 1);
+  // until-reset and session scopes
+  assert.equal((await post(ctx, { bucket: 'github-copilot', scope: { kind: 'until-reset' } })).status, 200);
+  assert.equal((await post(ctx, { bucket: 'github-copilot', scope: { kind: 'session', sessionId: 's-1' } })).status, 200);
+  // rejected without any state change
+  const n = JSON.parse(readFileSync(OVERRIDE, 'utf8')).grants.length;
+  const cross = await post(ctx, { bucket: 'github-copilot', scope: { kind: 'hours', hours: 1 } }, { host: HOST, origin: 'https://evil.example' });
+  assert.equal(cross.status, 403);
+  assert.equal(cross.json.reason, 'cross-origin');
+  const none = await post(ctx, { bucket: 'github-copilot', scope: { kind: 'hours', hours: 1 } }, { host: HOST });
+  assert.equal(none.status, 403);
+  assert.equal(none.json.reason, 'missing-origin');
+  assert.equal((await post(ctx, { bucket: 'github-copilot', scope: { kind: 'bogus' } })).status, 400);
+  assert.equal((await post(ctx, { bucket: 'Bad Bucket', scope: { kind: 'hours', hours: 1 } })).status, 400);
+  assert.equal(JSON.parse(readFileSync(OVERRIDE, 'utf8')).grants.length, n);
+  const put = await callRoute(ctx, '/api/quota-guardian/override', { method: 'PUT', headers: operator, body: {} });
   assert.equal(put.status, 405);
   await ctx.dispose();
+});
+
+test('routes: POST caps hours at 24h', async () => {
+  const { ctx } = await pausedCtx();
+  const t0 = Date.now();
+  const r = await post(ctx, { bucket: 'github-copilot', scope: { kind: 'hours', hours: 500 } });
+  assert.equal(r.status, 200);
+  assert.equal(r.json.grant.scope.hours, 24);
+  assert.ok(r.json.grant.expiresAt - t0 <= MAX_GRANT_MS + 5000);
+  await ctx.dispose();
+});
+
+test('deny message never mentions override, grants, the CLI or the route', async () => {
+  const { ctx } = await pausedCtx();
+  const d = await dispatchCopilot(ctx);
+  assert.equal(d.kind, 'deny');
+  assert.doesNotMatch(d.reason, FORBIDDEN);
+  assert.match(d.reason, /paused by quota/);
+  await ctx.dispose();
+});
+
+test('every gate deny reason template is free of override wording (source assertion covers blocked/unknown paths)', () => {
+  const src = readFileSync(new URL('../index.js', import.meta.url), 'utf8');
+  const a = src.indexOf('const reason = paused');
+  const b = src.indexOf('gateQueue.push(');
+  assert.ok(a > 0 && b > a);
+  const block = src.slice(a, b);
+  assert.doesNotMatch(block, FORBIDDEN);
+  assert.doesNotMatch(block, /pauseWhy/, 'reason detail (allowance-unknown etc.) is not echoed to agents');
+  assert.equal((src.match(/kind: 'deny'/g) || []).length, 1, 'exactly one deny site');
 });
 
 test('routes: GET lists sanitized grants; DELETE same-origin revokes; cross-origin/no-Origin rejected', async () => {
@@ -321,7 +376,9 @@ test('no agent tool: nothing in the plugin registers a tool or exposes override 
     assert.equal(/registerTool|ctx\.tool\(|tools\.register|defineTool/.test(src), false, f);
   }
   const plugin = readFileSync(new URL('../index.js', import.meta.url), 'utf8');
-  assert.equal(/overrides\.grant\(/.test(plugin), false, 'the plugin never calls grant()');
+  const calls = plugin.match(/overrides\.grant\(/g) || [];
+  assert.equal(calls.length, 1, 'grant() is called only from the same-origin POST route');
+  assert.ok(plugin.indexOf('overrides.grant(') > plugin.indexOf("if (method === 'POST')"), 'and only on the POST branch');
   await ctx.dispose();
 });
 

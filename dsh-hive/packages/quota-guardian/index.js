@@ -884,12 +884,8 @@ export function apply(ctx) {
       const blockedModels = Object.keys(bucket.modelConstraints || {}).filter((m) => bucket.modelConstraints[m]?.blocked);
       const idempotencyKey = `gate:${toolName}:${workRef}`;
       const reason = paused
-        ? `queued: quota-guardian parked this ${toolName} call because the personal allowance for ${gateKey} is ${pauseWhy === 'allowance-unknown' ? 'unreadable for too long (paused)' : 'spent (paused)'}; ` +
-          'no session was started; the pointer is in the durable queue and will resume automatically when the allowance resets or is raised ' +
-          '(status: GET /api/quota-guardian/status).'
-        : `queued: quota-guardian parked this ${toolName} call while quota is blocked for ${gateKey} (${[...blockedWindows, ...blockedModels].join(', ') || 'model constraint'}); ` +
-        'no session was started; the pointer is in the durable queue and will resume automatically when quota allows ' +
-        '(status: GET /api/quota-guardian/status).';
+        ? `queued: automated ${toolName} work is paused by quota (${gateKey}); no session was started. The pointer is in the durable queue and the operator decides when it continues.`
+        : `queued: automated ${toolName} work is paused by quota (${gateKey}); no session was started. The pointer is in the durable queue and will resume automatically when quota allows.`;
       gateQueue.push({ sessionId, workRef, toolName, idempotencyKey, at: now });
       log.info?.('[dsh-quota-guardian] pre-flight gate queued %s for %s (bucket %s)', toolName, sessionId ?? 'unknown-session', gateKey);
       return { kind: 'deny', reason, info: { name: 'QuotaGuardianQueued', code: 'QUOTA_GUARD_QUEUED' } };
@@ -1313,7 +1309,6 @@ export function apply(ctx) {
     try { originHost = new URL(origin).host.toLowerCase(); } catch { return 'cross-origin'; }
     const host = String(h.host || '').toLowerCase();
     if (!originHost || originHost !== host) return 'cross-origin';
-    if (String(h['x-quota-guardian-operator'] ?? '') !== '1') return 'missing-operator-header';
     return null;
   }
 
@@ -1381,10 +1376,11 @@ export function apply(ctx) {
       },
     }), 'quota-guardian check-now route');
 
-    // Override surface. Grants are NOT creatable over HTTP: the operator CLI
-    // (dsh-hive/scripts/quota-override.mjs) is the only grant path. This route
-    // lists active grants (GET, sanitized) and revokes one (DELETE ?id=, the
-    // safe direction, same-origin fenced). Every other method, POST included, is 405.
+    // Override surface. Operator decision: grants are made from the web UI
+    // (POST here, same-origin fenced) or the CLI, both through the same store
+    // (24 h cap, audit line, cross-process lock). GET lists active grants;
+    // DELETE ?id= revokes one. The fence is a same-origin check, not a
+    // security boundary: the audit line and status visibility are the control.
     ctx.effect(() => webServer.register({
       kind: 'exact',
       path: OVERRIDE_ROUTE,
@@ -1394,15 +1390,26 @@ export function apply(ctx) {
           json(res, 200, { ok: true, grants: (await overrides.list()).map(publicGrant) });
           return;
         }
-        if (method !== 'DELETE') {
+        if (method !== 'DELETE' && method !== 'POST') {
           json(res, 405, { ok: false, reason: 'method-not-allowed' });
           return;
         }
-        // Operator fence (a convenience, not a security boundary): a browser
-        // Origin equal to Host plus a marker header. No Origin = rejected.
         const fence = operatorFence(req.headers);
         if (fence) {
           json(res, 403, { ok: false, reason: fence });
+          return;
+        }
+        if (method === 'POST') {
+          let body;
+          try { body = await readJsonBody(req); } catch { json(res, 400, { ok: false, reason: 'bad-body' }); return; }
+          if (!body || typeof body !== 'object') { json(res, 400, { ok: false, reason: 'bad-body' }); return; }
+          await load();
+          const bucket = body.bucket;
+          const resetAt = state.buckets?.[bucket]?.allowance?.resetAt;
+          const result = await overrides.grant({ bucket, scope: body.scope, resetAt: typeof resetAt === 'number' ? resetAt : null });
+          if (!result.ok) { json(res, 400, { ok: false, reason: result.reason }); return; }
+          log.info?.('[dsh-quota-guardian] operator override granted (scope %s)', result.grant.scope.kind);
+          json(res, 200, { ok: true, grant: publicGrant(result.grant) });
           return;
         }
         let id = '';
