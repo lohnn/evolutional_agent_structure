@@ -64,7 +64,7 @@ DSH_HIVE_RAW="https://example.test/evolutional_agent_structure" \
 "$KIT/dsh-hive-update.sh" "$PROFILE" > "$ROOT/updater.log"
 
 archives=(
-  hive-dsh-agents-0.0.13.tgz
+  hive-dsh-agents-0.0.14.tgz
   hive-dsh-board-0.1.21.tgz
   hive-dsh-dream-archive-0.0.7.tgz
   hive-dsh-evolution-0.0.20.tgz
