@@ -1,6 +1,6 @@
 {
   "name": "@hive/dsh-helm",
-  "version": "0.0.11",
+  "version": "0.0.16",
   "private": true,
   "files": [
     "dist"
@@ -13,6 +13,10 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
+    "./role-routes": {
+      "types": "./dist/role-routes.d.ts",
+      "default": "./dist/role-routes.js"
+    },
     "./roles": {
       "types": "./dist/roles.d.ts",
       "default": "./dist/roles.js"
@@ -20,6 +24,10 @@
     "./role-gate": {
       "types": "./dist/role-gate.d.ts",
       "default": "./dist/role-gate.js"
+    },
+    "./bosun-guard": {
+      "types": "./dist/bosun-guard.d.ts",
+      "default": "./dist/bosun-guard.js"
     },
     "./package.json": "./package.json"
   },

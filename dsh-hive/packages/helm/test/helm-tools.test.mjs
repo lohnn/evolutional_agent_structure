@@ -171,10 +171,12 @@ test("explicit per-child model overrides the role-derived route; reasoningEffort
   dispose()
 })
 
-// ── Default model routes: deepseek V4.1 flash ──────────────────────────────
+// ── Default model routes: DeepSeek coordinators, GLM deckhands (WI-137) ────
 
-/** The default model for both role classes (bosun medium, hands low). */
+/** The coordinator default (bosun tier, medium effort). */
 const DEEPSEEK_FLASH = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
+/** The worker default (hands tier, low effort) — the GLM deckhand route. */
+const GLM_DECKHAND = "zai-org/GLM-5.3-Flash"
 
 test("default routes: a Helmsman's helm_dispatch bosuns get deepseek V4.1 flash/berget/medium", async () => {
   const captured = []
@@ -192,7 +194,7 @@ test("default routes: a Helmsman's helm_dispatch bosuns get deepseek V4.1 flash/
   dispose()
 })
 
-test("default routes: a bosun's helm_dispatch hands get the deepseek worker route (low)", async () => {
+test("default routes: a bosun's helm_dispatch hands get the GLM deckhand route (low), not the coordinator model", async () => {
   const captured = []
   const { byName, dispose } = collectTools(baseCtx({
     subagents: makeSubagents(captured),
@@ -202,19 +204,19 @@ test("default routes: a bosun's helm_dispatch hands get the deepseek worker rout
   assert.strictEqual(captured[0].agentPreset, "hands")
   assert.deepStrictEqual(captured[0].agentOptions, {
     provider: "berget",
-    model: DEEPSEEK_FLASH,
+    model: GLM_DECKHAND,
     reasoningEffort: "low",
   })
   dispose()
 })
 
-test("override precedence: explicit model and reasoningEffort both beat the deepseek defaults; partial overrides keep the remaining default", async () => {
+test("override precedence: explicit model and reasoningEffort both beat the defaults; partial overrides keep the remaining route default", async () => {
   const captured = []
   const { byName, dispose } = collectTools(baseCtx({ subagents: makeSubagents(captured) }))
   await byName.helm_dispatch.execute(
     { intent: "overrides", coordinators: JSON.stringify([
       { taskBrief: "full model+effort", role: "hands", model: "berget/zai-org/GLM-5.3-Flash", reasoningEffort: "high" },
-      { taskBrief: "model only", role: "bosun", model: "berget/zai-org/GLM-5.3-Flash" },
+      { taskBrief: "model only", role: "bosun", model: "berget/deepseek-ai/DeepSeek-V4.1-Flash-1214" },
       { taskBrief: "effort only", role: "hands", reasoningEffort: "medium" },
     ]) },
     exec(HELM_SESSION),
@@ -222,19 +224,55 @@ test("override precedence: explicit model and reasoningEffort both beat the deep
   // model replaces provider+model (and effort only when given); no effort → none injected.
   assert.deepStrictEqual(captured[0].agentOptions, {
     provider: "berget",
-    model: "zai-org/GLM-5.3-Flash",
+    model: GLM_DECKHAND,
     reasoningEffort: "high",
   })
   assert.deepStrictEqual(captured[1].agentOptions, {
     provider: "berget",
-    model: "zai-org/GLM-5.3-Flash",
+    model: DEEPSEEK_FLASH,
   })
-  // effort-only keeps the DeepSeek default provider+model, swaps only effort.
+  // effort-only keeps the class default provider+model (hands → GLM), swaps only effort.
   assert.deepStrictEqual(captured[2].agentOptions, {
     provider: "berget",
-    model: DEEPSEEK_FLASH,
+    model: GLM_DECKHAND,
     reasoningEffort: "medium",
   })
+  dispose()
+})
+
+// ── Explicit-override trace: deviations from the role default are observable,
+//    never refused ─────────────────────────────────────────────────────────────
+
+test("explicit-override trace: a non-default model notes the deviation on the result line and never refuses", async () => {
+  const captured = []
+  const { byName, dispose } = collectTools(baseCtx({ subagents: makeSubagents(captured) }))
+  const out = await byName.helm_dispatch.execute(
+    { intent: "override trace", coordinators: JSON.stringify([
+      { taskBrief: "bench-model hands", role: "hands", model: "berget/foo-monitor-model" },
+      { taskBrief: "bar-model bosun", role: "bosun", model: "bar/baz-model", reasoningEffort: "high" },
+    ]) },
+    exec(HELM_SESSION),
+  )
+  assert.strictEqual(captured.length, 2, "explicit overrides never refuse a dispatch")
+  assert.match(out, /explicit override \(default zai-org\/GLM-5\.3-Flash @ low\)/,
+    "the hands child's deviation from the GLM deckhand default is noted")
+  assert.match(out, /explicit override \(default deepseek-ai\/DeepSeek-V4\.1-Flash-1214 @ medium\)/,
+    "the bosun child's deviation from the DeepSeek coordinator default is noted")
+  dispose()
+})
+
+test("explicit-override trace: role-default routes carry no note; re-passing the identical default stays quiet", async () => {
+  const captured = []
+  const { byName, dispose } = collectTools(baseCtx({ subagents: makeSubagents(captured) }))
+  const out = await byName.helm_dispatch.execute(
+    { intent: "quiet routes", coordinators: JSON.stringify([
+      { taskBrief: "default hands", role: "hands" },
+      { taskBrief: "default bosun", role: "bosun" },
+    ]) },
+    exec(HELM_SESSION),
+  )
+  assert.strictEqual(captured.length, 2)
+  assert.ok(!out.includes("explicit override"), "a role-default route traces no override note")
   dispose()
 })
 
@@ -417,4 +455,109 @@ test("helm_collect returns the child's settled output", async () => {
   assert.match(result, /stopReason: completed/)
   assert.match(result, /done/)
   dispose()
+})
+
+
+test("provider anchored routes, overrides, and unknown fallbacks", async () => {
+  for (const [caller, args, expected] of [
+    ["helmsman", {}, {provider:"github-copilot",model:"claude-sonnet-5.5",reasoningEffort:"medium"}],
+    ["bosun", {workerDefault:true}, {provider:"github-copilot",model:"claude-haiku-5.5",reasoningEffort:"low"}],
+  ]) {
+    const captured = []
+    const {byName, dispose} = collectTools(baseCtx({subagents: makeSubagents(captured), agentPresets: makePresets({callerPreset:caller})}))
+    const e = exec("caller"); e.agent.options = {provider:"berget"}; e.agent.model = {current: () => ({provider:"github-copilot",model:"selected"})}
+    const out = await byName.helm_dispatch.execute({intent:"provider", ...args}, e)
+    assert.deepEqual(captured[0].agentOptions, expected)
+    assert.match(out, /provider anchor: github-copilot/)
+    dispose()
+  }
+  for (const provider of ["unlisted", undefined, "berget"]) {
+    const captured = []
+    const {byName, dispose} = collectTools(baseCtx({subagents: makeSubagents(captured)}))
+    const e = exec("caller"); e.agent.options = {provider}
+    const out = await byName.helm_dispatch.execute({intent:"provider"}, e)
+    assert.equal(captured[0].agentOptions.provider, "berget")
+    assert.match(out, provider === "berget" ? /provider anchor: berget/ : /provider anchor: unknown .*berget default block/)
+    dispose()
+  }
+  const captured = []
+  const {byName, dispose} = collectTools(baseCtx({subagents: makeSubagents(captured)}))
+  const e = exec("caller"); e.agent.model = {current: () => ({provider:"github-copilot"})}
+  const out = await byName.helm_dispatch.execute({intent:"override", coordinators: JSON.stringify([{taskBrief:"a",model:"other/model",reasoningEffort:"high"}, {taskBrief:"b",reasoningEffort:"low"}])}, e)
+  assert.deepEqual(captured[0].agentOptions, {provider:"other",model:"model",reasoningEffort:"high"})
+  assert.equal(captured[1].agentOptions.reasoningEffort,"low")
+  assert.match(out, /explicit override \(default claude-sonnet-5\.5 @ medium\)/)
+  dispose()
+})
+
+test("profile role routes merge and reject invalid routes", async () => {
+  const { mergeRoleRoutes } = await import("../dist/role-routes.js")
+  const routes = mergeRoleRoutes({"github-copilot":{worker:"github-copilot/claude-haiku-5.5@medium"}})
+  assert.equal(routes["github-copilot"].worker.model,"claude-haiku-5.5")
+  assert.equal(routes["github-copilot"].coordinator.model,"claude-sonnet-5.5")
+  assert.throws(() => mergeRoleRoutes({"github-copilot":{worker:"bad"}}), /roleRoutes/)
+  assert.throws(() => mergeRoleRoutes({newprovider:{worker:"p/m@low"}}), /roleRoutes/)
+  const captured=[]; const ctx=baseCtx({subagents:makeSubagents(captured)})
+  const tools={}; ctx.tools={register: def => {tools[def.name]=def; return () => {}}}
+  const dispose=applyDefault(ctx,{roleRoutes:{"github-copilot":{worker:"github-copilot/claude-haiku-5.5@medium"}}})
+  const e=exec("caller"); e.agent.options={provider:"github-copilot"}
+  const out = await tools.helm_dispatch.execute({intent:"configured",workerDefault:true},e)
+  assert.equal(captured[0].agentOptions.model,"claude-haiku-5.5")
+  assert.doesNotMatch(out, /roleRoutes config invalid/)
+  dispose()
+})
+
+
+test("invalid roleRoutes logs safely, registers tools, and dispatches built-in routes with a notice", async () => {
+  const captured = []
+  const errors = []
+  const tools = {}
+  const ctx = baseCtx({
+    subagents: makeSubagents(captured),
+    logger: { info: () => {}, warn: () => {}, error: (message) => errors.push(message) },
+  })
+  ctx.tools = { register: (def) => { tools[def.name] = def; return () => {} } }
+  let publishedRoutes
+  ctx.provide = (name, value) => { assert.equal(name, "helmRoleRoutes"); publishedRoutes = value; return () => {} }
+  const dispose = applyDefault(ctx, { roleRoutes: {
+    "github-copilot": { coordinator: "github-copilot/overridden@high", worker: "sensitive-invalid-value" },
+  } })
+  assert.equal(publishedRoutes["github-copilot"].coordinator.model, "claude-sonnet-5.5")
+  assert.deepEqual(Object.keys(tools).sort(), ["helm_cancel", "helm_collect", "helm_dispatch", "helm_prompt", "helm_resume", "helm_status"])
+  assert.equal(errors.length, 1)
+  assert.match(errors[0], /roleRoutes.*route must be provider\/model/)
+  assert.doesNotMatch(errors[0], /sensitive-invalid-value|overridden/)
+  const e = exec("caller"); e.agent.options = { provider: "github-copilot" }
+  for (let i = 0; i < 2; i++) {
+    const out = await tools.helm_dispatch.execute({ intent: "invalid config" }, e)
+    assert.match(out, /roleRoutes config invalid → built-in routes/)
+    assert.deepEqual(captured[i].agentOptions, { provider: "github-copilot", model: "claude-sonnet-5.5", reasoningEffort: "medium" })
+  }
+  dispose()
+})
+
+test("Cordis publishes configured route service for peer consumers", async () => {
+  const { Context } = await import("@deepseek-ai/cordis")
+  const ctx = new Context()
+  ctx.provide("tools", {register: () => () => {}})
+  ctx.provide("subagents", {})
+  ctx.plugin(applyDefault, {roleRoutes:{"github-copilot":{coordinator:"github-copilot/configured@high"}}})
+  await new Promise(resolve => setTimeout(resolve, 50))
+  assert.deepEqual(ctx.get("helmRoleRoutes")["github-copilot"].coordinator, {provider:"github-copilot",model:"configured",reasoningEffort:"high"})
+})
+
+test("nested helm instance (preset scope under the global one) does not re-register helmRoleRoutes", async () => {
+  const { Context } = await import("@deepseek-ai/cordis")
+  const root = new Context()
+  const registered = []
+  root.provide("tools", {register: (def) => { registered.push(def.name); return () => {} }})
+  root.provide("subagents", {})
+  root.plugin(applyDefault, {roleRoutes:{"github-copilot":{coordinator:"github-copilot/global@high"}}})
+  await new Promise(resolve => setTimeout(resolve, 50))
+  assert.equal(registered.length, 6)
+  // A preset-scoped include: a nested plugin composing helm again without config.
+  root.plugin({ name: "preset-scope", apply(scope) { scope.plugin(applyDefault) } })
+  await new Promise(resolve => setTimeout(resolve, 50))
+  assert.equal(registered.length, 12, "nested helm instance must finish apply and register its tools")
+  assert.deepEqual(root.get("helmRoleRoutes")["github-copilot"].coordinator, {provider:"github-copilot",model:"global",reasoningEffort:"high"})
 })
