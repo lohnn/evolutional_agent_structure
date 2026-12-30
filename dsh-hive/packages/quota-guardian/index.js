@@ -64,8 +64,6 @@ import {
   markResumed,
   markFailed,
   pendingCount,
-  incidentFingerprint,
-  MAX_POLL_BACKOFF_LEVEL,
   planRelease,
   canRelease,
   publicStatus,
@@ -248,9 +246,8 @@ export function apply(ctx) {
   /** Merge two normalized states: durable queue rows are unioned by key,
    *  terminal-done is sticky, and counters are max/most-recent. Used when a
    *  second process wrote the shared file since we loaded it. */
-  /** Merge two copies of ONE bucket's breaker record. `pendingRows` counts the
-   *  merged queue's live rows for this bucket and feeds the post-clear schedule. */
-  function mergeBucket(disk, mine, pendingRows = 0) {
+  /** Merge two copies of ONE bucket's breaker record. */
+  function mergeBucket(disk, mine) {
     const merged = { ...disk };
     merged.windows = {};
     const mineNewer = (mine.status?.observedAt ?? 0) >= (disk.status?.observedAt ?? 0);
@@ -289,7 +286,9 @@ export function apply(ctx) {
     merged.lastBlockAt = Math.max(disk.lastBlockAt ?? 0, mine.lastBlockAt ?? 0) || null;
     merged.lastClearAt = Math.max(disk.lastClearAt ?? 0, mine.lastClearAt ?? 0) || null;
     merged.lastCheckAt = Math.max(disk.lastCheckAt ?? 0, mine.lastCheckAt ?? 0) || null;
+    merged.nextCheckAt = mine.nextCheckAt ?? disk.nextCheckAt;
     merged.consecutivePollFailures = Math.max(disk.consecutivePollFailures ?? 0, mine.consecutivePollFailures ?? 0);
+    merged.pollBackoffLevel = Math.max(disk.pollBackoffLevel ?? 0, mine.pollBackoffLevel ?? 0);
     merged.canaryFailures = Math.max(disk.canaryFailures ?? 0, mine.canaryFailures ?? 0);
     merged.hints = mine.hints ?? disk.hints;
     if (mine.allowance || disk.allowance) {
@@ -318,36 +317,6 @@ export function apply(ctx) {
     // blocked is derived from the windows/models, never unioned.
     merged.blocked = WINDOWS.some((w) => merged.windows[w].blocked) ||
       Object.values(models).some((mc) => mc && mc.blocked === true);
-    // Poll schedule (2026-12-30): merge it AGAINST the block verdict, never
-    // blind-max/first-non-null. The old merge kept `mine.nextCheckAt ??
-    // disk.nextCheckAt` and max(pollBackoffLevel) across a clear, so a cleared
-    // bucket could carry a stale nextCheckAt already in the past and a
-    // level-6 backoff from the block that just ended — the schedule for the
-    // next poll became nonsense. Now:
-    if (merged.blocked) {
-      // Still blocked: keep the highest live backoff (capped) and the earliest
-      // future check. A past value survives only when nothing is future — it
-      // just means "poll now", and the poll rewrites a sane schedule.
-      merged.pollBackoffLevel = Math.min(
-        Math.max(disk.pollBackoffLevel ?? 0, mine.pollBackoffLevel ?? 0),
-        MAX_POLL_BACKOFF_LEVEL,
-      );
-      const nowMs = Date.now();
-      const future = [mine.nextCheckAt, disk.nextCheckAt].filter((v) => typeof v === 'number' && v >= nowMs);
-      merged.nextCheckAt = future.length > 0 ? Math.min(...future) : (mine.nextCheckAt ?? disk.nextCheckAt ?? null);
-    } else if (disk.blocked === true || mine.blocked === true) {
-      // A CLEAR is the newest fact for the schedule: the backoff resets and
-      // nextCheckAt is recomputed from now — pending work re-checks promptly
-      // (CLEAR_RELEASE_CHECK_MS); an idle bucket stops polling entirely.
-      merged.pollBackoffLevel = 0;
-      merged.nextCheckAt = pendingRows > 0 ? Date.now() + CLEAR_RELEASE_CHECK_MS : null;
-    } else {
-      // Neither copy was ever blocked in this round: the legacy merge keeps
-      // the poll-error backoff cadence (poll failures climb the level while
-      // unblocked too) and the owner's own next appointment.
-      merged.nextCheckAt = mine.nextCheckAt ?? disk.nextCheckAt;
-      merged.pollBackoffLevel = Math.max(disk.pollBackoffLevel ?? 0, mine.pollBackoffLevel ?? 0);
-    }
     return merged;
   }
 
@@ -372,7 +341,6 @@ export function apply(ctx) {
       const rank = { cancelled: 0, done: 1, failed: 2, resuming: 3, queued: 4 };
       if ((rank[q.state] ?? 0) >= (rank[prev.state] ?? 0)) byKey.set(q.key, q);
       else if (prev.state === 'resuming' && q.state === 'done') byKey.set(q.key, q);
-      else if (q.state === 'cancelled' && (q.updatedAt ?? 0) > (prev.updatedAt ?? 0)) byKey.set(q.key, q);
     }
     merged.queue = [...byKey.values()];
     merged.processedKeys = { ...disk.processedKeys, ...mine.processedKeys };
@@ -382,7 +350,7 @@ export function apply(ctx) {
     merged.buckets = {};
     for (const key of new Set([...Object.keys(disk.buckets || {}), ...Object.keys(mine.buckets || {})])) {
       const d = disk.buckets?.[key], m = mine.buckets?.[key];
-      merged.buckets[key] = d && m ? mergeBucket(d, m, pendingCount(merged, key)) : (m ?? d);
+      merged.buckets[key] = d && m ? mergeBucket(d, m) : (m ?? d);
     }
     merged.primaryProvider = mine.primaryProvider || disk.primaryProvider;
     // inflight: mine is the in-progress in-memory view. A null `mine.inflight`
@@ -686,27 +654,28 @@ export function apply(ctx) {
     };
     if (sessionId) sessionBuckets.set(sessionId, bucketKey);
     if (sessionId) {
-      // Incident-scoped dedupe (operator decision 2026-12-30): the dedupe key
-      // is the failing REQUEST (an incident fingerprint), not a permanent
-      // per-session done marker. The old freshness rule (force:true when the
-      // event was newer than the row's settle, then reopenDone) re-armed the
-      // single `sessionId::workRef` row forever — and workRef is almost always
-      // null, so a settled resume pointer suppressed every LATER quota
-      // incident of that session once one had resumed. The new semantics:
-      //   • an echo of a failure this row already carries (both observers
-      //     deliver the same LlmFailure — same requestId, or the same turn/
-      //     step when the id is absent) folds onto the row: no reopen, no
-      //     double enqueue, no second resume after it settles done;
-      //   • a genuinely NEW quota failure enqueues a NEW generation row
-      //     (sessionId::workRef#<n>) and supersedes any still-queued row of
-      //     that family. Done rows stay in the queue as audit history — they
-      //     are never deleted nor overwritten.
+      // A live failure event is a genuinely NEW failure even when this
+      // session's resume pointer had already resumed (done): the old hard
+      // 'already-done' filter silently swallowed it, so a session resumed
+      // once could never be re-queued when quota failed again (live incident
+      // 2026-12-27: Helmsman session resumed 2026-12-26 20:58Z was never
+      // auto-resumed by the next day's daily-quota block).
+      //
+      // Deterministic force rule: force:true ONLY when this event arrived
+      // strictly AFTER the row's last transition (updatedAt, else
+      // enqueuedAt) — i.e. the failure is newer than what the row already
+      // consumed. A same-instant or older event stays filtered. The dual
+      // observers (agent/request-error + session/event turn/end) echo ONE
+      // failure within the failed turn, minutes before any release can
+      // settle the row again, so such echoes still fold into the ordinary
+      // 'duplicate' filter rather than double-enqueueing.
       const workRef = typeof payload.workRef === 'string' ? payload.workRef : null;
-      const requestId =
-        typeof payload.requestId === 'string' && payload.requestId ? payload.requestId
-        : failure && typeof failure.requestId === 'string' && failure.requestId ? failure.requestId
-        : null;
-      const fp = incidentFingerprint({ sessionId, workRef, requestId, turn: turn ?? null, step: step ?? null, failure });
+      const key = queueKey(sessionId, workRef);
+      const row = state.queue.find((q) => q.key === key) ?? null;
+      const settledAt = row && typeof row.updatedAt === 'number'
+        ? row.updatedAt
+        : row && typeof row.enqueuedAt === 'number' ? row.enqueuedAt : null;
+      const force = settledAt !== null && now > settledAt;
       const enq = enqueueResume(state, {
         sessionId,
         provider,
@@ -716,17 +685,14 @@ export function apply(ctx) {
         step: typeof step === 'number' ? step : null,
         model: model ?? null,
         workRef,
-        incidentId: fp.id,
-        incidentKeys: fp.keys,
-        incidentCoarseKeys: fp.coarseKeys,
-        incidentEchoOnly: fp.echoOnly,
         idempotencyKey: typeof payload.idempotencyKey === 'string' ? payload.idempotencyKey : null,
+        force,
       }, now);
       if (enq.reopened) {
         log.info?.('[dsh-quota-guardian] re-opened done resume pointer for session %s (new quota failure)', sessionId);
       } else if (!enq.added && enq.reason) {
         // Silence here hid the 2026-12-27 incident: always say WHY an event
-        // did not queue (duplicate-incident / duplicate / missing-session).
+        // did not queue (already-done / duplicate / missing-session).
         log.info?.('[dsh-quota-guardian] enqueue filtered (%s) for session %s', enq.reason, sessionId);
       }
     }
@@ -977,7 +943,6 @@ export function apply(ctx) {
             account: payload && payload.account,
             sessionId,
             model,
-            requestId: failure && typeof failure.requestId === 'string' && failure.requestId ? failure.requestId : undefined,
             turn: payload && typeof payload.turn === 'number' ? payload.turn : undefined,
             step: payload && typeof payload.step === 'number' ? payload.step : undefined,
           }).catch((e) => {
@@ -1018,18 +983,7 @@ export function apply(ctx) {
       const provider = event.data && event.data.provider;
       const model = (event.data && event.data.model) || null;
       const turn = event.data && typeof event.data.turn === 'number' ? event.data.turn : undefined;
-      // The turn/end echo may carry the failing step (and the requestId lives
-      // on the same LlmFailure the request-error observer saw) — both fold the
-      // echo onto the incident row instead of enqueueing a second one.
-      const step = event.data && typeof event.data.step === 'number' ? event.data.step
-        : (reason && typeof reason.step === 'number' ? reason.step : undefined);
-      const requestId = reason.error && typeof reason.error.requestId === 'string' && reason.error.requestId
-        ? reason.error.requestId
-        : undefined;
-      onQuotaFailure({
-        failure: reason.error, provider, account: event.data && event.data.account, sessionId, model,
-        turn, step, requestId,
-      }).catch((e) => {
+      onQuotaFailure({ failure: reason.error, provider, account: event.data && event.data.account, sessionId, model, turn }).catch((e) => {
         log.warn?.('[dsh-quota-guardian] session/event observer failed: %s', messageOf(e));
       });
     } catch (e) {
@@ -1503,12 +1457,7 @@ export function apply(ctx) {
     },
     /** Test/ops seam: record a quota failure as if observed at the seam. */
     recordFailure: async (failure, meta = {}) => {
-      const observed = await onQuotaFailure({
-        failure, provider: meta.provider, account: meta.account, sessionId: meta.sessionId,
-        turn: typeof meta.turn === 'number' ? meta.turn : undefined,
-        step: typeof meta.step === 'number' ? meta.step : undefined,
-        requestId: typeof meta.requestId === 'string' && meta.requestId ? meta.requestId : undefined,
-      });
+      const observed = await onQuotaFailure({ failure, provider: meta.provider, account: meta.account, sessionId: meta.sessionId });
       return { observed, status: (await fullStatus()) };
     },
     /** Test/ops seam: enqueue a resume pointer for an existing session. */
@@ -1580,8 +1529,6 @@ export {
   enqueueResume,
   reopenDone,
   queueKey,
-  incidentFingerprint,
-  stableHash,
   planRelease,
   canRelease,
   publicStatus,

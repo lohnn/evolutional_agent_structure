@@ -796,91 +796,6 @@ export function nextCheckDelayMs({
 
 export const QUEUE_STATES = ['queued', 'resuming', 'done', 'failed', 'cancelled']
 
-// ── Incident fingerprints (incident-scoped dedupe) ───────────────────────────
-// A resume pointer is deduped by INCIDENT — the failing request — instead of a
-// permanent per-session done marker. The old scheme keyed one row per
-// (sessionId, workRef); workRef is usually null, so the key `sessionId::`
-// resumed a session once and then suppressed every later quota incident of
-// that session (operator-accepted root cause, 2026-12-30). Now a genuinely new
-// incident always enqueues a new generation row and supersedes any still-live
-// pointer, while echoes of the SAME failure (both DSH observers carry the same
-// LlmFailure) fold onto the existing row. Done rows stay in the queue as
-// audit history: they are never deleted, overridden or reopened in place.
-
-/** Deterministic FNV-1a (32-bit) over a string, as 8 hex chars. No deps and
- *  stable across processes. Used for fingerprint digests only — failure
- *  messages are hashed here, never stored. */
-export function stableHash(input) {
-  const s = typeof input === 'string' ? input : String(input ?? '')
-  let h = 0x811c9dc5
-  for (let i = 0; i < s.length; i++) {
-    h ^= s.charCodeAt(i)
-    h = Math.imul(h, 0x01000193)
-  }
-  return (h >>> 0).toString(16).padStart(8, '0')
-}
-
-/**
- * Fingerprint ONE quota failure so that duplicate notifications of the same
- * incident fold together while a genuinely new incident of the same session
- * never collides with it.
- *
- * Anchor priority (Helmsman requirement, incident 2026-12-30):
- *   1. requestId  — the failing request; both observer echoes (agent/
- *     request-error payload.failure and session/event turn/end reason.error)
- *     carry the same LlmFailure and therefore the same id
- *   2. turn+step  — one failed turn, when the request id is absent
- *   3. turn alone — the coarser turn/end echo may know only the turn; it must
- *     still fold onto the more precise request-error row, but a precise event
- *     (it knows its step or requestId) never folds on the bare turn
- *   4. hash(code|status|turn|step|message) — last resort; the message is only
- *     ever hashed here
- *
- * Returns the primary id plus the full key sets. `keys` holds the STRONG
- * anchors — matching on those alone is always safe (exact identity of the
- * failure). `coarseKeys` holds the bare turn anchors, which only fold events
- * flagged `echoOnly` (they know neither a requestId nor their step) onto a
- * same-turn row — that is exactly what the turn/end echo is; a step-carrying
- * replay of a different failure at the same turn stays its own incident.
- *
- * @param {object} [input] { sessionId, workRef, requestId, turn, step, failure }
- * @returns {{ id: string, keys: string[], coarseKeys: string[], echoOnly: boolean }}
- */
-export function incidentFingerprint(input = {}) {
-  const sessionId = typeof input.sessionId === 'string' ? input.sessionId : ''
-  const requestId = typeof input.requestId === 'string' && input.requestId.trim()
-    ? input.requestId.trim()
-    : null
-  const turn = Number.isFinite(input.turn) ? input.turn : null
-  const step = Number.isFinite(input.step) ? input.step : null
-  const f = input.failure && typeof input.failure === 'object' ? input.failure : {}
-  const code = typeof f.code === 'string' ? f.code.toUpperCase() : ''
-  const status = typeof f.status === 'number' ? f.status : ''
-  const message = typeof f.message === 'string' ? f.message : ''
-  const scope = `${sessionId}|${input.workRef ?? ''}`
-  const keys = []
-  if (requestId) keys.push(`${scope}|req:${requestId}`)
-  if (turn !== null && step !== null) keys.push(`${scope}|t${turn}s${step}`)
-  keys.push(`${scope}|h:${stableHash(`${code}|${status}|${turn ?? ''}|${step ?? ''}|${message}`)}`)
-  const coarseKeys = turn !== null ? [`${scope}|t${turn}`] : []
-  return { id: keys[0], keys, coarseKeys, echoOnly: requestId === null && step === null }
-}
-
-/** Strong match keys recorded on a queue row (older rows may carry only the id). */
-function incidentKeysOf(row) {
-  if (Array.isArray(row.incidentKeys) && row.incidentKeys.length > 0) {
-    return row.incidentKeys.filter((k) => typeof k === 'string' && k)
-  }
-  return row.incidentId && typeof row.incidentId === 'string' ? [row.incidentId] : []
-}
-
-/** Coarse (bare-turn) match keys recorded on a queue row. */
-function incidentCoarseKeysOf(row) {
-  return Array.isArray(row.incidentCoarseKeys)
-    ? row.incidentCoarseKeys.filter((k) => typeof k === 'string' && k)
-    : []
-}
-
 /**
  * Re-arm one already-done queue row IN PLACE on a genuinely new quota failure:
  * same key → same single row, never a duplicate. Resets the row to queued,
@@ -911,29 +826,16 @@ export function reopenDone(state, key, errorCategory, now = Date.now(), bucket =
 }
 
 /**
- * Idempotent enqueue of a resume pointer. With incident input (an incident
- * fingerprint from incidentFingerprint — every live quota-failure observer
- * path passes one) the dedupe key is the INCIDENT: an echo of a failure the
- * row already consumed (same requestId, or the same turn/step when the id is
- * absent) folds onto the existing row — never a duplicate row, never a second
- * resume. A genuinely NEW incident never inherits an older incident's done
- * marker: it enqueues a NEW generation row (key `sessionId::workRef#<n>`,
- * generation 1 keeps the legacy key `sessionId::workRef`) and cancels any
- * still-queued row of the same pointer family. Done rows are never touched:
- * they stay in the queue as audit history.
+ * Idempotent enqueue of a resume pointer. The same (sessionId, workRef) pair
+ * is one logical item forever: duplicates from repeated failure events or a
+ * restarted process collapse onto the existing record.
  *
- * Without incident input (the pre-flight gate, operator seams) the legacy
- * one-row-per-(sessionId, workRef) semantics apply unchanged: duplicates
- * collapse onto the existing record and `force` re-arms a done row in place.
+ * A done row is a hard duplicate filter by default: a stale echo of a failure
+ * the row already consumed must not requeue it ('already-done'). A genuinely
+ * NEW quota failure passes input.force (see onQuotaFailure's freshness rule);
+ * reopenDone() then re-arms the SAME row — one row per key, never a duplicate.
  *
- * A done row is a hard duplicate filter by default for the legacy path: a
- * stale echo of a failure the row already consumed must not requeue it
- * ('already-done'). A genuinely NEW quota failure passes input.force (see
- * onQuotaFailure's freshness rule); reopenDone() then re-arms the SAME row —
- * one row per key, never a duplicate.
- *
- * @param {object} [input.force] reopen an already-done row on a new failure (legacy path)
- * @param {object} [input.incidentId, input.incidentKeys] incident fingerprint (incident path)
+ * @param {object} [input.force] reopen an already-done row on a new failure
  * @returns {{added: boolean, item: object, reason?: string, reopened?: boolean}}
  */
 export function enqueueResume(state, input, now = Date.now()) {
@@ -943,89 +845,6 @@ export function enqueueResume(state, input, now = Date.now()) {
   const bucket = typeof input.bucket === 'string' && input.bucket ? input.bucket : bucketKeyFor(provider, input.account)
   const workRef = typeof input.workRef === 'string' && input.workRef ? input.workRef : (input.workRef === null ? null : null)
   const errorCategory = typeof input.errorCategory === 'string' ? input.errorCategory : (state.lastErrorCategory ?? null)
-
-  // ── incident-scoped dedupe ────────────────────────────────────────────────
-  const incidentKeys = Array.isArray(input?.incidentKeys)
-    ? input.incidentKeys.filter((k) => typeof k === 'string' && k)
-    : []
-  const incidentCoarseKeys = Array.isArray(input?.incidentCoarseKeys)
-    ? input.incidentCoarseKeys.filter((k) => typeof k === 'string' && k)
-    : []
-  const incidentId = typeof input?.incidentId === 'string' && input.incidentId
-    ? input.incidentId
-    : (incidentKeys[0] ?? null)
-  if (incidentId) {
-    const matchKeys = incidentKeys.length > 0 ? incidentKeys : [incidentId]
-    // A coarse echo (it knows neither a requestId nor its step — the turn/end
-    // record) may fold onto a same-turn row via the bare turn anchor. An event
-    // that knows better must match exactly: two distinct failures at the same
-    // turn (new step/req) stay two incidents.
-    const echoOnly = input?.incidentEchoOnly === true
-    // 1) An echo of a failure this row already carries — queued, released or
-    //    long settled done — must not re-enqueue, must not reopen the row,
-    //    and must not cause a second resume after it is done. The row itself
-    //    is the durable dedupe record (it survives restarts; done rows stay
-    //    as audit), so this check scans every row of every generation.
-    for (const row of state.queue) {
-      const rowKeys = incidentKeysOf(row)
-      const strongHit = rowKeys.length > 0 && rowKeys.some((k) => matchKeys.includes(k))
-      const coarseHit = echoOnly
-        && incidentCoarseKeys.length > 0
-        && incidentCoarseKeysOf(row).some((k) => incidentCoarseKeys.includes(k))
-      if (strongHit || coarseHit) {
-        return { added: false, item: row, reason: 'duplicate-incident' }
-      }
-    }
-    // 2) Genuinely NEW incident. Supersede still-queued rows of the same
-    //    pointer family: one live resume pointer per (session, workRef) at a
-    //    time, so a second real incident re-enters and resumes exactly once.
-    //    The superseded row remains in the queue (state 'cancelled',
-    //    supersededAt stamped) — history, not deletion. A 'resuming' row is
-    //    left alone: its release is already in flight; the row settles after.
-    const family = state.queue.filter((r) => r.sessionId === sessionId && (r.workRef ?? null) === (workRef ?? null))
-    for (const row of family) {
-      if (row.state !== 'queued') continue
-      row.state = 'cancelled'
-      row.supersededAt = now
-      row.updatedAt = now
-      state.updatedAt = now
-    }
-    const generation = family.length + 1
-    let key = queueKey(sessionId, workRef)
-    if (generation > 1) key = `${key}#${generation}`
-    while (state.queue.some((r) => r.key === key)) {
-      key = `${queueKey(sessionId, workRef)}#${++generation}`
-    }
-    const item = {
-      key,
-      sessionId,
-      workRef,
-      generation,
-      incidentId,
-      incidentKeys: matchKeys,
-      incidentCoarseKeys: [...incidentCoarseKeys],
-      turn: typeof input.turn === 'number' ? input.turn : null,
-      step: typeof input.step === 'number' ? input.step : null,
-      idempotencyKey: typeof input.idempotencyKey === 'string' && input.idempotencyKey
-        ? input.idempotencyKey
-        : key,
-      provider,
-      bucket,
-      errorCategory,
-      model: typeof input.model === 'string' && input.model ? input.model : null,
-      state: 'queued',
-      enqueuedAt: now,
-      updatedAt: now,
-      attempts: 0,
-      lastError: null,
-      inflightAt: null,
-    }
-    state.queue.push(item)
-    state.updatedAt = now
-    return { added: true, item }
-  }
-
-  // ── legacy one-row-per-key path (no incident info: gate + operator seams) ──
   const key = queueKey(sessionId, workRef)
 
   if (state.processedKeys[key] === 'done') {

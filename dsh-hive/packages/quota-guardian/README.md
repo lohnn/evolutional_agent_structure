@@ -31,13 +31,9 @@ When a model call fails with a quota-family error (Berget HTTP 429 /
    clears the window on the next poll.
 5. **Recovers through a single-flight canary**: one session first, verify
    every window allows it, then gradual one-per-tick release. Each queued
-   session is resumed **exactly once** per incident (cross-process claims are
-   taken under a file lock). Dedupe is scoped to the INCIDENT — the failing
-   request: duplicate notifications of one failure (both observers, or a late
-   replay after the resume settled) fold onto the existing queue row, while a
-   genuinely new quota failure for the session always re-enters as a new
-   generation row (`sessionId::workRef#<n>`). Done rows stay in the queue as
-   audit history. Live sessions receive a `followup()`; cold sessions are
+   session is resumed **exactly once** (done keys are sticky; cross-process
+   claims are taken under a file lock; duplicate failure events are
+   idempotent). Live sessions receive a `followup()`; cold sessions are
    resumed via `ctx.agents.resume()` and then receive the followup.
 6. **Persists across restarts** (`~/.dsh/quota-guardian.json`, atomic
    rename, merge-on-write with a cross-process lock) and rehydrates the
