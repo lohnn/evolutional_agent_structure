@@ -1,18 +1,19 @@
-// Config guard: the source-of-truth agent-default-model rows in
-// every DSH profile must resolve new plain sessions and no-override peer
-// spawns to DeepSeek V4.1 Flash — never silently to Kimi.
+// Config guard: the agent-default-model rows in every DSH profile must match
+// this machine's local default (see $DSH_HOME/agent-default-model.local.json),
+// so new plain sessions and no-override peer spawns resolve to the route the
+// operator chose — never silently to some other model.
 //
-// Run: node --test dsh-hive/scripts/default-model-guard.test.mjs
+// Run: node --test scripts/default-model-guard.test.mjs   (from dsh-hive/)
 //
 // Why this reads the profile files directly: the peer-spawn fallback in
 // @hive/dsh-evolution resolves `agentDefaultModel.currentSelection()` at call
-// time (the same selection a plain new session gets via the session
-// controller's agentOptions()). The kernel Config is composed from the
-// profile's cordis.patch.yml — so a Kimi/GLM value in ANY profile's
-// agent-default-model row is exactly the silent-fallback regression.
+// time. The kernel Config is composed from the profile's cordis.patch.yml, so
+// a row that drifts from the local value is exactly the silent-fallback
+// regression.
 //
-// The test is cwd-independent: it reads $DSH_HOME (default ~/.dsh) profiles.
-// If a profile file is absent (CI without profiles) the profile is skipped.
+// Cwd-independent: reads $DSH_HOME (default ~/.dsh). If the local file is
+// absent the whole guard skips with an explanation (no machine default chosen
+// yet). A profile file that is absent is skipped too.
 
 import { test } from "node:test"
 import assert from "node:assert/strict"
@@ -21,8 +22,17 @@ import { homedir } from "node:os"
 import { join } from "node:path"
 
 const DSH_HOME = process.env.DSH_HOME ?? join(homedir(), ".dsh")
+const LOCAL_FILE = join(DSH_HOME, "agent-default-model.local.json")
 const PROFILES = ["web", "hive", "headless"]
-const DEEPSEEK = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
+
+async function readLocal() {
+  try {
+    return JSON.parse(await readFile(LOCAL_FILE, "utf8"))
+  } catch (err) {
+    if (err.code === "ENOENT") return undefined
+    throw err
+  }
+}
 
 /** Extract the config block of the agent-default-model row from a patch text. */
 function defaultRowConfig(text) {
@@ -44,32 +54,26 @@ async function readProfile(name) {
   }
 }
 
+const local = await readLocal()
+
+test("machine-local default is set (guard skips with an explanation otherwise)", async (t) => {
+  if (local === undefined) return t.skip(`${LOCAL_FILE} absent — no machine default chosen; run default-model-canon.mjs --set-local <provider>/<model> --apply`)
+  assert.equal(typeof local.provider, "string", "provider present")
+  assert.equal(typeof local.model, "string", "model present")
+})
+
 for (const name of PROFILES) {
-  test(`${name} profile: agent-default-model is DeepSeek V4.1 Flash on berget @ medium (never Kimi)`, async (t) => {
+  test(`${name} profile: agent-default-model row equals the machine-local default`, async (t) => {
+    if (local === undefined) return t.skip("no machine-local default file")
     const text = await readProfile(name)
     if (text === undefined) return t.skip(`${join(DSH_HOME, "profiles", name, "cordis.patch.yml")} not present`)
     const cfg = defaultRowConfig(text)
     assert.ok(cfg, `${name}: agent-default-model row present`)
-    assert.equal(cfg.provider, "berget", `${name}: provider`)
-    assert.equal(cfg.model, DEEPSEEK, `${name}: model`)
-    assert.equal(cfg.reasoningEffort, "medium", `${name}: reasoningEffort`)
-    assert.doesNotMatch(cfg.model, /Kimi|moonshotai/i, `${name}: must not resolve to Kimi`)
-    assert.doesNotMatch(cfg.model, /GLM|zai-org/i, `${name}: must not resolve to GLM`)
+    assert.equal(cfg.provider, local.provider, `${name}: provider`)
+    assert.equal(cfg.model, local.model, `${name}: model`)
+    assert.equal(cfg.reasoningEffort, local.reasoningEffort ?? "medium", `${name}: reasoningEffort`)
   })
 }
-
-test("no profile's agent-default-model row names Kimi as the model value (the silent-fallback guard)", async (t) => {
-  let seen = 0
-  for (const name of PROFILES) {
-    const text = await readProfile(name)
-    if (text === undefined) continue
-    seen++
-    const cfg = defaultRowConfig(text)
-    if (!cfg) continue
-    assert.ok(!/Kimi|moonshotai/i.test(cfg.model), `${name}: agent-default-model.model must not be Kimi (got ${cfg.model})`)
-  }
-  if (seen === 0) return t.skip("no profile files on this host")
-})
 
 test("Kimi stays a selectable catalog model (the guard is about the default, not availability)", async (t) => {
   const text = await readProfile("web")
