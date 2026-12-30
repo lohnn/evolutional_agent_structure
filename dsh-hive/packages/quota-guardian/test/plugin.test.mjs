@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { mkdtempSync, mkdirSync, readFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -418,15 +418,24 @@ test('a queued session is released after the breaker clears (no stranding)', asy
 test('a new quota failure after a done resume re-queues that session exactly once (WI-135 incident)', async () => {
   // Live incident 2026-12-27: a session whose resume pointer was already done
   // (resumed the previous day) was filtered as 'already-done' on the next
-  // day's quota failure, so it was never auto-resumed again.
+  // day's quota failure, so it was never auto-resumed again. Since the
+  // incident-scoped dedupe (2026-12-30) that failure enqueues a NEW generation
+  // row — the done row stays behind as audit, and a real failure always
+  // carries a fresh requestId, which is what now scopes the dedupe.
   isolatedState();
   const ctx = makeCtx();
   plugin.apply(ctx);
   await tick();
   const svc = ctx._provided.get('quotaGuardian');
 
-  // Block 1: queued, cleared, resumed — the row settles done.
-  await ctx._emit('agent/request-error', agentPayload('ses-reopen', { code: 'RATE_LIMIT', status: 429 }), async () => undefined);
+  // Block 1: queued (request req-1, failed turn 1), cleared, resumed — the
+  // generation-1 row settles done.
+  await ctx._emit('agent/request-error', agentPayload('ses-reopen', { code: 'RATE_LIMIT', status: 429, requestId: 'req-1' }), async () => undefined);
+  await tick();
+  await ctx._emit('session/event', { id: 'ses-reopen' }, {
+    type: 'turn/end',
+    data: { turn: 1, provider: 'berget', reason: { kind: 'error', error: { code: 'RATE_LIMIT', status: 429, message: '429', requestId: 'req-1' } } },
+  });
   await tick();
   budgetResponse = { status: 200, body: sampleBudgets(0, 10, 20) };
   const first = await svc.checkNow();
@@ -438,13 +447,13 @@ test('a new quota failure after a done resume re-queues that session exactly onc
   // Block 2 (the next day in production): a genuinely NEW quota failure for
   // the same session must go back to the queue — exactly once. The failure is
   // delivered through BOTH observers as in a real failed turn (request-error
-  // waterfall + the session/event turn/end record); the echo must fold into
-  // the duplicate filter, not enqueue twice.
-  await ctx._emit('agent/request-error', agentPayload('ses-reopen', { code: 'RATE_LIMIT', status: 429 }), async () => undefined);
+  // waterfall + the session/event turn/end record) carrying the SAME new
+  // requestId, so the echo folds into the incident filter, not a second row.
+  await ctx._emit('agent/request-error', { ...agentPayload('ses-reopen', { code: 'RATE_LIMIT', status: 429, requestId: 'req-2' }), turn: 2, step: 1 }, async () => undefined);
   await tick();
   await ctx._emit('session/event', { id: 'ses-reopen' }, {
     type: 'turn/end',
-    data: { turn: 2, provider: 'berget', reason: { kind: 'error', error: { code: 'RATE_LIMIT', status: 429, message: '429' } } },
+    data: { turn: 2, provider: 'berget', reason: { kind: 'error', error: { code: 'RATE_LIMIT', status: 429, message: '429', requestId: 'req-2' } } },
   });
   await tick();
   const st = await svc.status();
@@ -452,12 +461,16 @@ test('a new quota failure after a done resume re-queues that session exactly onc
   assert.equal(st.queuedCount, 1, 'the done row re-entered the queue on the new block');
   const disk2 = JSON.parse(readFileSync(process.env.DSH_QUOTA_GUARDIAN_STATE, 'utf8'));
   const rows = disk2.queue.filter((q) => q.sessionId === 'ses-reopen');
-  assert.equal(rows.length, 1, 'one row per key — no duplicates');
-  assert.equal(rows[0].state, 'queued');
-  assert.equal(rows[0].attempts, 0, 'attempts reset on reopen');
-  assert.equal(rows[0].lastError, null);
-  assert.notEqual(rows[0].updatedAt, disk1.queue.find((q) => q.sessionId === 'ses-reopen').updatedAt, 'row re-stamped');
-  assert.equal(disk2.processedKeys['ses-reopen::'], undefined, 'done marker cleared');
+  assert.equal(rows.length, 2, 'the done generation-1 row stays as audit + one new live row');
+  const doneRow = rows.find((q) => q.state === 'done');
+  const liveRow = rows.find((q) => q.state === 'queued');
+  assert.equal(doneRow.key, 'ses-reopen::', 'prior done row untouched as history');
+  assert.equal(disk2.processedKeys['ses-reopen::'], 'done', 'prior incident marker preserved');
+  assert.equal(liveRow.key, 'ses-reopen::#2', 'new incident gets a new generation key');
+  assert.equal(liveRow.generation, 2);
+  assert.notEqual(liveRow.incidentId, doneRow.incidentId, 'a new incident never reuses an old fingerprint');
+  assert.equal(liveRow.attempts, 0);
+  assert.equal(liveRow.lastError, null);
 
   // Clear again: the same session releases a second time, still exactly once.
   budgetResponse = { status: 200, body: sampleBudgets(0, 10, 20) };
@@ -467,4 +480,156 @@ test('a new quota failure after a done resume re-queues that session exactly onc
   assert.equal(ctx._followups.filter((f) => f.id === 'ses-reopen').length, 2, 'resumed again through the same session, once each cycle');
   assert.equal((await svc.checkNow()).released.length, 0, 'no duplicate rows linger after release');
   for (const d of ctx._disposers) d();
+});
+
+test('a late echo of a DONE incident folds: no reopen, no double enqueue, no second resume', async () => {
+  // Both DSH observers deliver ONE failure (same LlmFailure → same requestId);
+  // a turn/end echo even without the requestId still carries the failed turn.
+  // None of these may reopen a row the incident already settled.
+  const ctx = freshCtx();
+  plugin.apply(ctx);
+  await tick();
+  const svc = ctx._provided.get('quotaGuardian');
+  const failure = { code: 'RATE_LIMIT', status: 429, message: '429', requestId: 'req-9' };
+
+  // Incident: request-error + the turn/end echo → exactly one queued row.
+  await ctx._emit('agent/request-error', { ...agentPayload('ses-echo', failure), turn: 3, step: 4 }, async () => undefined);
+  await tick();
+  await ctx._emit('session/event', { id: 'ses-echo' }, {
+    type: 'turn/end',
+    data: { turn: 3, step: 4, provider: 'berget', reason: { kind: 'error', error: { ...failure } } },
+  });
+  await tick();
+  assert.equal((await svc.status()).queuedCount, 1, 'one row for the one incident');
+  budgetResponse = { status: 200, body: sampleBudgets(0, 10, 20) };
+  const rel = await svc.checkNow();
+  assert.equal(rel.released.length, 1);
+  assert.equal(ctx._followups.length, 1);
+  const path = process.env.DSH_QUOTA_GUARDIAN_STATE;
+  const disk1 = JSON.parse(readFileSync(path, 'utf8'));
+  assert.equal(disk1.queue.filter((q) => q.sessionId === 'ses-echo').length, 1);
+  assert.equal(disk1.queue[0].state, 'done');
+
+  // LATE echo of the SAME incident after done — the requestId echo, then the
+  // coarser no-requestId turn/end echo (same failed turn). Neither reopens.
+  await ctx._emit('agent/request-error', { ...agentPayload('ses-echo', failure), turn: 3, step: 4 }, async () => undefined);
+  await tick();
+  await ctx._emit('session/event', { id: 'ses-echo' }, {
+    type: 'turn/end',
+    data: { turn: 3, provider: 'berget', reason: { kind: 'error', error: { code: 'RATE_LIMIT', status: 429, message: '429' } } },
+  });
+  await tick();
+  const disk2 = JSON.parse(readFileSync(path, 'utf8'));
+  assert.equal(disk2.queue.filter((q) => q.sessionId === 'ses-echo').length, 1, 'no second row');
+  assert.equal(disk2.queue[0].state, 'done', 'the done row was not reopened');
+  assert.equal(disk2.processedKeys['ses-echo::'], 'done');
+
+  // A fresh check resumes nothing a second time.
+  const rel2 = await svc.checkNow();
+  assert.equal(rel2.released.length, 0, 'no second resume after the row is done');
+  assert.equal(ctx._followups.length, 1);
+  for (const d of ctx._disposers) d();
+});
+
+test('a clear recomputes the poll schedule: no stale past nextCheckAt, backoff level resets on merge', async () => {
+  const ctx = freshCtx();
+  plugin.apply(ctx);
+  await tick();
+  const svc = ctx._provided.get('quotaGuardian');
+  const path = process.env.DSH_QUOTA_GUARDIAN_STATE;
+
+  // Two sessions into the queue while the breaker is open.
+  await ctx._emit('agent/request-error', agentPayload('ses-sched-1', { code: 'RATE_LIMIT', status: 429, requestId: 'req-s1' }), async () => undefined);
+  await ctx._emit('agent/request-error', agentPayload('ses-sched-2', { code: 'RATE_LIMIT', status: 429, requestId: 'req-s2' }), async () => undefined);
+  await tick();
+
+  // Simulate the stale disk copy of another (blocked-era) process: level 6,
+  // a next check already in the past, windows still marked blocked.
+  const makeStale = () => {
+    const stale = JSON.parse(readFileSync(path, 'utf8'));
+    const b = stale.buckets.berget;
+    b.pollBackoffLevel = 6;
+    b.consecutivePollFailures = 6;
+    b.nextCheckAt = Date.now() - 5000;
+    for (const w of ['daily', 'weekly', 'monthly']) {
+      b.windows[w].blocked = true;
+      b.windows[w].blockedAt = Date.now() - 600_000;
+      b.windows[w].lastResetSeenAt = 0;
+    }
+    stale.updatedAt = Date.now() + 5; // force the next save() to merge against it
+    writeFileSync(path, JSON.stringify(stale));
+  };
+
+  // Clear with pending work: the merge must NOT carry the stale level across
+  // the clear, and the next check must be recomputed from now.
+  makeStale();
+  budgetResponse = { status: 200, body: sampleBudgets(0, 10, 20) };
+  const res = await svc.checkNow();
+  assert.equal(res.released.length, 1, 'canary released the head row');
+  const merged = JSON.parse(readFileSync(path, 'utf8')).buckets.berget;
+  assert.equal(merged.blocked, false);
+  assert.equal(merged.pollBackoffLevel, 0, 'a clear resets the backoff level (old merge max(0,6)=6)');
+  assert.equal(typeof merged.nextCheckAt, 'number', 'a pending queue keeps a scheduled re-check');
+  assert.ok(merged.nextCheckAt > Date.now() - 1000, 'the schedule is recomputed, never the stale past value');
+
+  // Release the rest, then re-plant the stale copy into an IDLE cleared
+  // bucket: the merged schedule must stop cleanly, not keep a past check.
+  const rel2 = await svc.checkNow();
+  assert.equal(rel2.released.length, 1);
+  makeStale();
+  // Save-only trigger: an empty session is 'missing-session' — nothing enqueues.
+  await svc.enqueue({ sessionId: '' });
+  const idleDisk = JSON.parse(readFileSync(path, 'utf8'));
+  assert.equal(idleDisk.queue.length, 2, 'the trigger enqueued nothing');
+  const idle = idleDisk.buckets.berget;
+  assert.equal(idle.blocked, false);
+  assert.equal(idle.pollBackoffLevel, 0);
+  assert.equal(idle.nextCheckAt, null, 'idle bucket is timer-cleared, not stuck on a stale past check');
+  for (const d of ctx._disposers) d();
+});
+
+test('incident dedupe survives a restart: rows reload, a second incident gets its own row', async () => {
+  freshCtx();
+  const ctx1 = makeCtx();
+  plugin.apply(ctx1);
+  await tick();
+  const svc1 = ctx1._provided.get('quotaGuardian');
+  const failure = (reqId) => ({ code: 'RATE_LIMIT', status: 429, message: '429', requestId: reqId });
+
+  // First incident for the session: queued, NOT yet released.
+  await ctx1._emit('agent/request-error', { ...agentPayload('ses-restart', failure('req-1')), turn: 1, step: 1 }, async () => undefined);
+  await tick();
+  assert.equal((await svc1.status()).queuedCount, 1);
+  for (const d of ctx1._disposers) d();
+
+  // Restart: a new instance rehydrates the same durable rows.
+  const path = process.env.DSH_QUOTA_GUARDIAN_STATE;
+  const ctx2 = makeCtx();
+  plugin.apply(ctx2);
+  await tick();
+  const svc2 = ctx2._provided.get('quotaGuardian');
+
+  // A second real incident (new requestId, next turn) supersedes the still
+  // queued row from before the restart and gets its own generation row.
+  await ctx2._emit('agent/request-error', { ...agentPayload('ses-restart', failure('req-2')), turn: 2, step: 1 }, async () => undefined);
+  await tick();
+  const disk = JSON.parse(readFileSync(path, 'utf8'));
+  const rows = disk.queue.filter((q) => q.sessionId === 'ses-restart');
+  assert.deepEqual(rows.map((q) => `${q.key}:${q.state}`), ['ses-restart:::cancelled', 'ses-restart::#2:queued'],
+    'the pre-restart row is superseded (kept as audit), the new incident has its own row');
+  assert.equal(rows[1].generation, 2);
+  assert.equal(rows[1].attempt ?? rows[1].attempts, 0);
+  // A late replay of the first (superseded) incident adds nothing.
+  await ctx2._emit('agent/request-error', { ...agentPayload('ses-restart', failure('req-1')), turn: 1, step: 1 }, async () => undefined);
+  await tick();
+  const disk2 = JSON.parse(readFileSync(path, 'utf8'));
+  assert.equal(disk2.queue.filter((q) => q.sessionId === 'ses-restart').length, 2, 'no extra row for the replay');
+  assert.equal((await svc2.status()).queuedCount, 1, 'exactly one live pointer');
+
+  // Release: exactly one resume, and the replay incident resumes nothing.
+  budgetResponse = { status: 200, body: sampleBudgets(0, 10, 20) };
+  const rel = await svc2.checkNow();
+  assert.equal(rel.released.length, 1);
+  assert.equal(ctx2._followups.length, 1);
+  for (const d of ctx2._disposers) d();
 });

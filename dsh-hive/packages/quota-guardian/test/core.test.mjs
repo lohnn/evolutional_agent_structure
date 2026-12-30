@@ -20,6 +20,8 @@ import {
   nextCheckDelayMs,
   earliestResetAt,
   dueResets,
+  incidentFingerprint,
+  stableHash,
   CLEAR_RELEASE_CHECK_MS,
   MAX_POLL_BACKOFF_LEVEL,
 } from '../core.js';
@@ -526,4 +528,176 @@ test('non-quota failures never touch breaker state or queue', () => {
   }
   assert.equal(s.blocked, false);
   assert.equal(pendingCount(s), 0);
+});
+
+// ── incident-scoped dedupe (2026-12-30) ──────────────────────────────────────
+
+const fpFor = ({ sessionId, turn, step, requestId, failure = quotaFailure(), workRef = null }) =>
+  incidentFingerprint({ sessionId, workRef, turn, step, requestId, failure });
+
+/** The enqueue fragment onQuotaFailure passes for a fingerprint. */
+const inc = (fp) => ({
+  incidentId: fp.id, incidentKeys: fp.keys,
+  incidentCoarseKeys: fp.coarseKeys, incidentEchoOnly: fp.echoOnly,
+});
+
+test('incidentFingerprint: requestId wins; both observers of ONE failure share the same id', () => {
+  // The request-error payload and the turn/end echo carry the same LlmFailure.
+  const reqErrorView = incidentFingerprint({
+    sessionId: 'ses-1', turn: 7, step: 3, requestId: 'req-77', failure: quotaFailure({ requestId: 'req-77' }),
+  });
+  const turnEndView = incidentFingerprint({
+    sessionId: 'ses-1', turn: 7, requestId: 'req-77', failure: quotaFailure({ requestId: 'req-77' }),
+  });
+  assert.equal(reqErrorView.id.includes('req:req-77'), true, 'request id is the primary anchor');
+  assert.equal(reqErrorView.id, turnEndView.id, 'both echoes fold onto one incident id');
+  // A different requestId is a different incident, never collides.
+  const next = incidentFingerprint({
+    sessionId: 'ses-1', turn: 8, step: 1, requestId: 'req-78', failure: quotaFailure({ requestId: 'req-78' }),
+  });
+  assert.equal(next.keys.some((k) => reqErrorView.keys.includes(k)), false, 'distinct request ids never share a key');
+});
+
+test('incidentFingerprint: turn+step fallback; the step-less turn/end echo folds via the coarse turn anchor only', () => {
+  const withStep = incidentFingerprint({ sessionId: 'ses-1', turn: 3, step: 2, failure: quotaFailure() });
+  const echoNoStep = incidentFingerprint({ sessionId: 'ses-1', turn: 3, failure: quotaFailure() });
+  assert.equal(withStep.id.includes('t3s2'), true);
+  // The echo knows less: its strong keys never intersect, only the bare turn.
+  assert.equal(echoNoStep.keys.some((k) => withStep.keys.includes(k)), false);
+  assert.deepEqual(echoNoStep.coarseKeys, withStep.coarseKeys, 'the same turn folds via the coarse anchor');
+  assert.equal(echoNoStep.echoOnly, true, 'an echo without requestId/step may fold on the coarse anchor');
+  assert.equal(withStep.echoOnly, false, 'a precise event never folds on the coarse anchor');
+  // A genuinely NEW incident (different turn) never matches — at any strength.
+  const later = incidentFingerprint({ sessionId: 'ses-1', turn: 4, step: 2, failure: quotaFailure() });
+  assert.match(later.coarseKeys[0], /\|t4$/, 'the bare turn anchor is session-scoped');
+  assert.equal(later.keys.some((k) => withStep.keys.includes(k)), false, 'a new turn is a new incident');
+  // And the echo of a DIFFERENT turn never folds via the turn anchor.
+  assert.equal(later.coarseKeys.some((k) => withStep.coarseKeys.includes(k)), false);
+});
+
+test('incidentFingerprint: last resort hashes code+status+turn+step+message (message only ever hashed)', () => {
+  const a = incidentFingerprint({ sessionId: 'ses-1', failure: quotaFailure() }); // no turn at all
+  const b = incidentFingerprint({ sessionId: 'ses-1', failure: quotaFailure() });
+  assert.equal(a.id, b.id, 'the same failure object folds without turn/requestId');
+  const c = incidentFingerprint({ sessionId: 'ses-1', failure: quotaFailure({ message: 'weekly quota exceeded' }) });
+  assert.notEqual(a.id, c.id, 'a different message is a different incident');
+  assert.equal(JSON.stringify(a).includes('Too Many Requests'), false, 'the message never survives verbatim');
+  assert.equal(stableHash('abc'), stableHash('abc'));
+  assert.notEqual(stableHash('abc'), stableHash('abd'));
+});
+
+test('incidentFingerprint: keys are scoped to the session (two sessions never collide)', () => {
+  const a = incidentFingerprint({ sessionId: 'ses-A', turn: 1, failure: quotaFailure() });
+  const b = incidentFingerprint({ sessionId: 'ses-B', turn: 1, failure: quotaFailure() });
+  assert.equal(a.keys.some((k) => b.keys.includes(k)), false);
+});
+
+test('ai second real incident after a done row re-enters as a NEW generation row (blank workRef, no suppression)', () => {
+  const s = createState(T0);
+  const fp1 = fpFor({ sessionId: 'ses-1', turn: 1, step: 1, requestId: 'req-1' });
+  const first = enqueueResume(s, { sessionId: 'ses-1', workRef: null, errorCategory: 'rate-limit', ...inc(fp1) }, T0);
+  assert.equal(first.added, true);
+  assert.equal(first.item.key, 'ses-1::', 'generation 1 keeps the legacy key');
+  assert.equal(markResumed(s, first.item.key, T0 + 100), true);
+  assert.equal(pendingCount(s), 0);
+
+  // A SECOND real incident (new request, next turn) must NOT be blocked by the
+  // first incident's done marker, even though workRef is null.
+  const fp2 = fpFor({ sessionId: 'ses-1', turn: 2, step: 1, requestId: 'req-2' });
+  const second = enqueueResume(s, { sessionId: 'ses-1', workRef: null, errorCategory: 'quota', turn: 2, step: 1, ...inc(fp2) }, T0 + 86_400_000);
+  assert.equal(second.added, true, 'the new incident re-enters');
+  assert.equal(second.item.key, 'ses-1::#2', 'new generation row, never a collision with the audit row');
+  assert.equal(second.item.generation, 2);
+  assert.equal(second.item.incidentId, fp2.id);
+  assert.equal(pendingCount(s), 1);
+
+  // Prior done rows remain as audit history: untouched, still in the queue.
+  assert.equal(s.queue.length, 2);
+  assert.equal(s.queue[0].state, 'done');
+  assert.equal(s.queue[0].key, 'ses-1::');
+  assert.equal(s.processedKeys['ses-1::'], 'done', 'the prior incident marker survives');
+  assert.equal(s.processedKeys['ses-1::#2'], undefined);
+
+  // The new generation settles into its own done record.
+  assert.equal(markResumed(s, second.item.key, T0 + 86_402_000), true);
+  assert.equal(s.processedKeys['ses-1::#2'], 'done');
+  assert.equal(markResumed(s, second.item.key, T0 + 86_403_000), false, 'resumes exactly once per generation');
+});
+
+test('ai duplicate echo of the same incident never re-enqueues, reopens or double-settles', () => {
+  const s = createState(T0);
+  const fp = fpFor({ sessionId: 'ses-1', turn: 1, step: 1, requestId: 'req-1' });
+  const first = enqueueResume(s, { sessionId: 'ses-1', ...inc(fp) }, T0);
+  assert.equal(s.queue.length, 1);
+
+  // While queued: the turn/end echo (same requestId) collapses onto the row.
+  const echo = enqueueResume(s, { sessionId: 'ses-1', ...inc(fp) }, T0 + 1);
+  assert.equal(echo.added, false);
+  assert.equal(echo.reason, 'duplicate-incident');
+  assert.equal(s.queue.length, 1);
+  assert.equal(s.queue[0].state, 'queued', 'the row was not disturbed');
+  assert.equal(pendingCount(s), 1);
+
+  // Also a step-less echo (turn anchor only) folds — the bare turn anchor is
+  // admissible exactly when the event knows neither requestId nor step.
+  const coarse = fpFor({ sessionId: 'ses-1', turn: 1, requestId: null });
+  assert.equal(coarse.echoOnly, true);
+  const echo2 = enqueueResume(s, {
+    sessionId: 'ses-1', ...inc(coarse)
+  }, T0 + 2);
+  assert.equal(echo2.added, false, 'the coarser echo folds on the shared turn anchor');
+  assert.equal(s.queue.length, 1);
+
+  // A PRECISE second failure at the same turn (new step, new requestId) is a
+  // genuinely NEW incident — it must never fold on the bare turn anchor.
+  const fpStep2 = fpFor({ sessionId: 'ses-1', turn: 1, step: 2, requestId: 'req-2' });
+  const other = enqueueResume(s, {
+    sessionId: 'ses-1', ...inc(fpStep2)
+  }, T0 + 3);
+  assert.equal(other.added, true, 'a step-carrying event requires exact anchors');
+  assert.equal(other.item.key, 'ses-1::#2');
+
+  // After done: a replay of the SAME incident must NOT reopen it.
+  assert.equal(markResumed(s, first.item.key, T0 + 100), true);
+  assert.equal(markResumed(s, other.item.key, T0 + 101), true, 'the second incident settles exactly once too');
+  const replay = enqueueResume(s, { sessionId: 'ses-1', ...inc(fp) }, T0 + 86_400_000);
+  assert.equal(replay.added, false);
+  assert.equal(replay.reason, 'duplicate-incident');
+  assert.ok(s.queue.every((q) => q.state === 'done'), 'both rows stay done, neither reopened');
+  assert.equal(pendingCount(s), 0, 'no second resume');
+  assert.equal(s.queue.length, 2, 'no duplicate row either — both settled rows stay as audit');
+});
+
+test('ai a new incident supersedes a still-queued row of the same family (one live pointer, one resume)', () => {
+  const s = createState(T0);
+  const fp1 = fpFor({ sessionId: 'ses-1', turn: 1, step: 1, requestId: 'req-1' });
+  enqueueResume(s, { sessionId: 'ses-1', ...inc(fp1) }, T0);
+  const fp2 = fpFor({ sessionId: 'ses-1', turn: 1, step: 2, requestId: 'req-2' });
+  const second = enqueueResume(s, { sessionId: 'ses-1', ...inc(fp2) }, T0 + 5_000);
+  assert.equal(second.added, true);
+  assert.equal(pendingCount(s), 1, 'exactly one live pointer remains');
+  assert.equal(s.queue.length, 2, 'the superseded row stays as audit, not deleted');
+  const superseded = s.queue.find((q) => q.key === 'ses-1::');
+  assert.equal(superseded.state, 'cancelled');
+  assert.equal(superseded.supersededAt, T0 + 5_000);
+  // A resuming (in-flight release) row is never superseded — it settles first.
+  s.queue.find((q) => q.key === second.item.key).state = 'resuming';
+  const fp3 = fpFor({ sessionId: 'ses-1', turn: 1, step: 3, requestId: 'req-3' });
+  const third = enqueueResume(s, { sessionId: 'ses-1', ...inc(fp3) }, T0 + 6_000);
+  assert.equal(third.added, true);
+  assert.equal(s.queue.find((q) => q.key === second.item.key).state, 'resuming', 'in-flight release untouched');
+});
+
+test('ai legacy no-incident path is unchanged (force reopen, already-done filter)', () => {
+  const s = createState(T0);
+  const a = enqueueResume(s, { sessionId: 'ses-1' }, T0);
+  assert.equal(a.item.incidentId, undefined);
+  assert.equal(markResumed(s, a.item.key, T0 + 1), true);
+  const stale = enqueueResume(s, { sessionId: 'ses-1' }, T0 + 2);
+  assert.equal(stale.added, false);
+  assert.equal(stale.reason, 'already-done', 'legacy path keeps its hard done filter');
+  const fresh = enqueueResume(s, { sessionId: 'ses-1', force: true }, T0 + 3);
+  assert.equal(fresh.reopened, true, 'legacy force reopen still re-arms the same row');
+  assert.equal(fresh.item.key, a.item.key);
+  assert.equal(s.queue.length, 1, 'legacy path stays one row per key');
 });
